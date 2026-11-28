@@ -27,7 +27,7 @@ public class Panel extends JPanel implements ActionListener
   // Map types for different ways to visualize
   public enum MapType
   {
-    DEFAULT, STATE, GEOGRAPHIC, POPULATION, SITE, WEATHER
+    DEFAULT, STATE, GEOGRAPHIC, POPULATION, SITE, SETTLEMENT, TRADE, ROADS, WEATHER
   }
   // Button event types
   public enum ButtonType
@@ -60,6 +60,9 @@ public class Panel extends JPanel implements ActionListener
   private MapType map = MapType.DEFAULT;
   // Tile selected by clicking on the map, null if none
   private Coordinate selected = null;
+  // Trade view: a route (seller, buyer) or a cart clicked on the map
+  private Coordinate[] picked_route = null;
+  private Trade.Shipment picked_cart = null;
 
   public TileManager tm;
   public JFrame frame;
@@ -125,53 +128,53 @@ public class Panel extends JPanel implements ActionListener
     this.tm = new TileManager(width, height, map_path);
   }
 
+  // Map views, in the order their buttons are shown
+  private static final String[] VIEW_NAMES = {
+    "Default", "Geography", "Settlements", "State", "Trade", "Roads", "Population Density", "Settlement Score" };
+  private static final MapType[] VIEW_TYPES = {
+    MapType.DEFAULT, MapType.GEOGRAPHIC, MapType.SETTLEMENT, MapType.STATE, MapType.TRADE, MapType.ROADS, MapType.POPULATION, MapType.SITE };
+
   public JPanel buildUI()
   {
     frame = new JFrame("Pulchra");
     panel = new JPanel(new BorderLayout(8, 8));
     panel.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
 
-    // [Top] Toolbar, two rows
+    // [Top] Toolbar: the date, stepping and running, saving and loading
     JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
-    JPanel event_bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
-    JPanel toolbars = new JPanel(new GridLayout(2, 1));
+    JPanel toolbars = new JPanel(new GridLayout(1, 1));
     toolbars.add(toolbar);
-    toolbars.add(event_bar);
-    String[] map_types = { "State", "Geography", "Default", "Population Density", "Settlement Score" };
-    JComboBox<String> map_box = new JComboBox<String>(map_types);
-    map_box.setSelectedItem("Default");
-    map_box.addActionListener(new ActionListener() {
-        public void actionPerformed(ActionEvent e) {
-          JComboBox<?> cb = (JComboBox<?>)e.getSource();
-          String map_type = (String)cb.getSelectedItem();
-          guiLog("View changed to " + map_type);
-          switch (map_type)
-          {
-            case "State":
-              map = MapType.STATE;
-              break;
-            case "Geography":
-              map = MapType.GEOGRAPHIC;
-              break;
-            case "Population Density":
-              map = MapType.POPULATION;
-              break;
-            case "Settlement Score":
-              map = MapType.SITE;
-              break;
-            default:
-              map = MapType.DEFAULT;
-              break;
-          }
-          printMap();
-        }
-    });
+
+    // [Left] Side bar: a button for every map view, then events
+    JPanel side = new JPanel();
+    side.setLayout(new BoxLayout(side, BoxLayout.Y_AXIS));
+    JPanel views = new JPanel(new GridLayout(0, 1, 0, 4));
+    views.setBorder(BorderFactory.createCompoundBorder(
+      BorderFactory.createTitledBorder(BorderFactory.createLineBorder(Color.BLACK, 2), "Map view"),
+      BorderFactory.createEmptyBorder(4, 6, 6, 6)));
+    ButtonGroup view_group = new ButtonGroup();
+    for (int i = 0; i < VIEW_NAMES.length; i++)
+    {
+      final String name = VIEW_NAMES[i];
+      final MapType type = VIEW_TYPES[i];
+      JToggleButton b = new JToggleButton(name, type == map);
+      b.setFocusPainted(false);
+      b.addActionListener(e -> {
+        if (map == type) return;
+        map = type;
+        guiLog("View changed to " + name);
+        printMap();
+      });
+      view_group.add(b);
+      views.add(b);
+    }
+    views.setAlignmentX(Component.LEFT_ALIGNMENT);
+    views.setMaximumSize(new Dimension(Integer.MAX_VALUE, views.getPreferredSize().height));
+    side.add(views);
+    side.add(Box.createVerticalStrut(8));
     JButton button = new JButton("Update");
     button.addActionListener(this);
     date_label = new JLabel();
-    toolbar.add(new JLabel("View:"));
-    toolbar.add(map_box);
-    toolbar.add(Box.createHorizontalStrut(12));
     toolbar.add(date_label);
     toolbar.add(Box.createHorizontalStrut(12));
     toolbar.add(button);
@@ -219,13 +222,21 @@ public class Panel extends JPanel implements ActionListener
     toolbar.add(load_button);
     run_timer = new javax.swing.Timer(speed_delays[1], e -> runOneWeek());
     // Events: pick one, select a tile on the map, then run it there
-    event_bar.add(new JLabel("Event:"));
+    JPanel events = new JPanel(new GridLayout(0, 1, 0, 4));
+    events.setBorder(BorderFactory.createCompoundBorder(
+      BorderFactory.createTitledBorder(BorderFactory.createLineBorder(Color.BLACK, 2), "Event"),
+      BorderFactory.createEmptyBorder(4, 6, 6, 6)));
     event_box = new JComboBox<String>(event_types);
-    event_bar.add(event_box);
+    events.add(event_box);
     JButton run_event = new JButton("Run on selected tile");
     run_event.addActionListener(e -> runEvent());
-    event_bar.add(run_event);
+    events.add(run_event);
+    events.setAlignmentX(Component.LEFT_ALIGNMENT);
+    events.setMaximumSize(new Dimension(Integer.MAX_VALUE, events.getPreferredSize().height));
+    side.add(events);
+    side.add(Box.createVerticalGlue());
     panel.add(toolbars, BorderLayout.NORTH);
+    panel.add(side, BorderLayout.WEST);
 
     // [Left] Map
     canvas = new MapCanvas();
@@ -330,12 +341,7 @@ public class Panel extends JPanel implements ActionListener
       case GEOGRAPHIC:
         return tile.getTileColor();
       case STATE:
-        // A no-state Tile is defaulted to white
-        if (tm.getState(c) == null)
-        {
-          return Color.WHITE;
-        }
-        return tm.getState(c).getColor();
+        return stateColor(tile, tm.getState(c));
       // Set color based on current population over max population found
       case POPULATION:
         if (max_population > 0)
@@ -346,6 +352,12 @@ public class Panel extends JPanel implements ActionListener
         return Color.WHITE;
       case SITE:
         return siteColor(SiteScore.evaluate(tm, c));
+      case SETTLEMENT:
+        return settlementColor(tile);
+      case TRADE:
+        return tradeColor(tile);
+      case ROADS:
+        return roadColor(tile);
       default:
         // The color from the source map image
         if (tile.getColor() != null)
@@ -392,6 +404,9 @@ public class Panel extends JPanel implements ActionListener
         }
       }
       drawMarkers(g);
+      if (map == MapType.SETTLEMENT) drawSettlementNames(g);
+      if (map == MapType.STATE) drawStates(g);
+      if (map == MapType.TRADE) drawTrade(g);
       // Outline the selected tile. Small tiles get the outline drawn around
       //  them instead of inside, so it stays visible.
       if (selected != null)
@@ -457,6 +472,590 @@ public class Panel extends JPanel implements ActionListener
     }
     g.setStroke(old_stroke);
     g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, old_aa);
+  }
+
+  // Settlements view: each settlement in its own colour (the same every
+  //  time, from its id), its more built-up tiles darker; other land faded
+  private static Color settlementColor(Tile tile)
+  {
+    Settlement g = tile.getSettlement();
+    if (g == null)
+    {
+      Color base = tile.getTileColor();
+      return new Color((base.getRed() + 3 * 235) / 4, (base.getGreen() + 3 * 235) / 4, (base.getBlue() + 3 * 235) / 4);
+    }
+    float hue = (float)((g.getId() * 0.618033988749895 + 0.05) % 1.0);
+    float brightness = Math.max(0.4f, 0.92f - 0.1f * tile.getInfrastructureLevel());
+    return Color.getHSBColor(hue, 0.8f, brightness);
+  }
+
+  // State view: a state's tiles in its colour, darker where more built up,
+  //  settled tiles stronger than its claims; land nobody rules faded
+  private static Color stateColor(Tile tile, State st)
+  {
+    if (st == null)
+    {
+      Color base = tile.getTileColor();
+      return new Color((base.getRed() + 3 * 235) / 4, (base.getGreen() + 3 * 235) / 4, (base.getBlue() + 3 * 235) / 4);
+    }
+    float[] hsb = Color.RGBtoHSB(st.getColor().getRed(), st.getColor().getGreen(), st.getColor().getBlue(), null);
+    if (tile.getSettlement() == null)
+    {
+      // Land it rules that nobody has settled
+      return Color.getHSBColor(hsb[0], 0.28f, 0.97f);
+    }
+    float brightness = Math.max(0.4f, 0.92f - 0.1f * tile.getInfrastructureLevel());
+    return Color.getHSBColor(hsb[0], 0.75f, brightness);
+  }
+
+  // State view: outlines (thick between states, thin between a state's
+  //  settlements), each state's name by its capital, its settlements' names
+  //  smaller
+  private void drawStates(Graphics2D g)
+  {
+    int scale = tileSize();
+    Object old_aa = g.getRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING);
+    g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+    Stroke old_stroke = g.getStroke();
+    int[][] sides = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } };
+    // Each state's border: wherever its land meets land it doesn't rule
+    g.setStroke(new BasicStroke(3));
+    g.setColor(new Color(20, 20, 20));
+    for (int x = 0; x < tm.getWidth(); x++)
+    {
+      for (int y = 0; y < tm.getHeight(); y++)
+      {
+        State st = tm.getState(tm.getCoordinate(x, y));
+        if (st == null) continue;
+        for (int[] d : sides)
+        {
+          if (tm.getState(tm.getCoordinate(x + d[0], y + d[1])) != st) drawEdge(g, x, y, d, scale);
+        }
+      }
+    }
+    // Its settlements inside it, thinner
+    g.setStroke(new BasicStroke(1.5f));
+    g.setColor(new Color(40, 40, 40, 200));
+    for (Settlement s : tm.getSettlementGroups())
+    {
+      for (Tile t : s.getTiles())
+      {
+        Coordinate c = t.getCoordinate();
+        for (int[] d : sides)
+        {
+          Coordinate n = tm.getCoordinate(c.x + d[0], c.y + d[1]);
+          if (tm.settlementOf(n) != s && tm.getState(n) == s.getState()) drawEdge(g, c.x, c.y, d, scale);
+        }
+      }
+    }
+    g.setStroke(old_stroke);
+    int map_width = tm.getWidth() * scale;
+    Font small = new Font("SansSerif", Font.PLAIN, Math.max(10, Math.min(12, scale - 6)));
+    Font big = new Font("SansSerif", Font.BOLD, Math.max(12, Math.min(16, scale - 2)));
+    for (Settlement s : tm.getSettlementGroups())
+    {
+      boolean capital = s.getState() != null && s.getState().getCapital() == s;
+      String label = capital ? s.getState().getName() : s.getName();
+      g.setFont(capital ? big : small);
+      FontMetrics fm = g.getFontMetrics();
+      int w = fm.stringWidth(label);
+      int x = Math.max(3, Math.min(map_width - w - 3, s.getSeat().x * scale + scale / 2 - w / 2));
+      int y = s.getSeat().y * scale - 4;
+      if (y - fm.getAscent() < 0) y = s.getSeat().y * scale + scale + fm.getAscent() + 2;
+      g.setColor(capital ? new Color(255, 255, 255, 230) : new Color(255, 255, 255, 190));
+      g.fillRoundRect(x - 3, y - fm.getAscent(), w + 6, fm.getAscent() + fm.getDescent(), 6, 6);
+      g.setColor(Color.BLACK);
+      g.drawString(label, x, y);
+    }
+    g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, old_aa);
+  }
+
+  // Roads view: land darker brown the more it's been travelled (road use
+  //  counted on a log scale: 10, 100, 1,000, ... each a step darker); sea
+  //  and untravelled land faded
+  private static Color roadColor(Tile tile)
+  {
+    Color base = tile.getTileColor();
+    Color faded = new Color((base.getRed() + 4 * 240) / 5, (base.getGreen() + 4 * 240) / 5, (base.getBlue() + 4 * 240) / 5);
+    if (tile.getTileType() == Tile.TileType.SEA) return faded;
+    double k = Math.max(0.0, Math.min(1.0, Math.log10(Math.max(1.0, tile.getRoadUse())) / 5.0));
+    if (k <= 0.0) return faded;
+    Color road = new Color(110, 60, 20);
+    return new Color((int)(faded.getRed() + (road.getRed() - faded.getRed()) * k),
+                     (int)(faded.getGreen() + (road.getGreen() - faded.getGreen()) * k),
+                     (int)(faded.getBlue() + (road.getBlue() - faded.getBlue()) * k));
+  }
+
+  // ROADS view: how worn the land here is, how fast it's crossed, and which
+  //  trade routes go through it
+  private void appendRoads(StringBuilder sb, Tile tile)
+  {
+    sb.append("<table>");
+    if (tile.getTileType() == Tile.TileType.SEA)
+    {
+      row(sb, "Road", "Sea: no roads");
+      sb.append("</table>");
+      return;
+    }
+    double now = tile.getTravelTime();
+    double unworn = Tile.travelTime(tile.getTileType(), 1.0, tile.getInfrastructureLevel());
+    row(sb, "Road use", String.format("%,.0f", tile.getRoadUse()));
+    row(sb, "Crossing it", String.format("%.0f minutes (%.0f unworn, %.0f%% quicker)", now, unworn,
+      Math.max(0.0, (1.0 - now / unworn) * 100)));
+    row(sb, "Danger", String.format("%.2f%% chance of death crossing it", tm.getHazard(selected) * 100));
+    row(sb, "Wear fades", String.format("to %.0f%% each year unless it's used", Tile.road_decay_per_year * 100));
+    sb.append("</table>");
+    // Trade routes through here (last 52 weeks)
+    Map<String, Double> through = new TreeMap<String, Double>();
+    for (Trade.Sale sale : tm.getTrade().getHistory())
+    {
+      if (!pathOf(sale.from, sale.to).contains(selected)) continue;
+      through.merge(partnerName(sale.from) + " to " + partnerName(sale.to), sale.value(), Double::sum);
+    }
+    sb.append("<h3>Trade routes through here (last 52 weeks)</h3>");
+    if (through.isEmpty())
+    {
+      sb.append("<p>None</p>");
+      return;
+    }
+    sb.append("<table>");
+    for (Map.Entry<String, Double> e : through.entrySet()) row(sb, e.getKey(), String.format("%,.0f bread worth", e.getValue()));
+    sb.append("</table>");
+  }
+
+  // Trade view: a settled tile green if its land grows more food than its
+  //  people eat (it feeds the rest of its settlement), orange if less (it's
+  //  fed by them), stronger the bigger the difference; other land faded
+  private static final Color FEEDS = new Color(46, 125, 50);
+  private static final Color FED = new Color(230, 120, 20);
+  private static Color tradeColor(Tile tile)
+  {
+    Color base = tile.getTileColor();
+    Color faded = new Color((base.getRed() + 4 * 240) / 5, (base.getGreen() + 4 * 240) / 5, (base.getBlue() + 4 * 240) / 5);
+    if (tile.getSettlement() == null) return faded;
+    double grown = tile.getFoodGrown(), eaten = tile.getFoodEaten();
+    if (grown + eaten < 1.0) return new Color(225, 225, 225);
+    // log2 of the ratio, so 2x as much and half as much look alike
+    double r = Math.log((grown + 1.0) / (eaten + 1.0)) / Math.log(2.0);
+    double k = Math.min(1.0, Math.abs(r) / 2.0);
+    Color to = r >= 0 ? FEEDS : FED;
+    int w = 245;
+    return new Color((int)(w + (to.getRed() - w) * (0.25 + 0.75 * k)), (int)(w + (to.getGreen() - w) * (0.25 + 0.75 * k)),
+                     (int)(w + (to.getBlue() - w) * (0.25 + 0.75 * k)));
+  }
+
+  // Trade routes in the last year, as { from, to } -> value in BREAD
+  private Map<String, double[]> tradeRoutes()
+  {
+    Map<String, double[]> routes = new LinkedHashMap<String, double[]>();
+    for (Trade.Sale sale : tm.getTrade().getHistory())
+    {
+      String key = sale.from.x + "," + sale.from.y + ">" + sale.to.x + "," + sale.to.y;
+      routes.computeIfAbsent(key, k -> new double[] { sale.from.x, sale.from.y, sale.to.x, sale.to.y, 0.0 })[4] += sale.value();
+    }
+    return routes;
+  }
+
+  private static final Color DOMESTIC = new Color(25, 90, 200);
+  private static final Color FOREIGN = new Color(200, 30, 45);
+  private static final Color STATELESS = new Color(90, 90, 90);
+
+  // Trade view: state borders, settlement outlines, a line for each trade
+  //  route between settlements in the last year (thicker for more, arrow
+  //  towards the buyer; blue within a state, red between states), carts on
+  //  the road, and a legend
+  private void drawTrade(Graphics2D g)
+  {
+    int scale = tileSize();
+    Object old_aa = g.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+    g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+    Stroke old_stroke = g.getStroke();
+    int[][] sides = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } };
+    // State borders, dashed
+    g.setStroke(new BasicStroke(2f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10f, new float[] { 5f, 4f }, 0f));
+    g.setColor(new Color(60, 60, 60, 170));
+    for (int x = 0; x < tm.getWidth(); x++)
+    {
+      for (int y = 0; y < tm.getHeight(); y++)
+      {
+        State st = tm.getState(tm.getCoordinate(x, y));
+        if (st == null) continue;
+        for (int[] d : sides)
+        {
+          if (tm.getState(tm.getCoordinate(x + d[0], y + d[1])) != st) drawEdge(g, x, y, d, scale);
+        }
+      }
+    }
+    // Settlement outlines
+    g.setStroke(new BasicStroke(1.5f));
+    g.setColor(new Color(30, 30, 30));
+    for (Settlement st : tm.getSettlementGroups())
+    {
+      for (Tile t : st.getTiles())
+      {
+        Coordinate c = t.getCoordinate();
+        for (int[] d : sides)
+        {
+          if (tm.settlementOf(tm.getCoordinate(c.x + d[0], c.y + d[1])) != st) drawEdge(g, c.x, c.y, d, scale);
+        }
+      }
+    }
+    // Routes
+    Map<String, double[]> routes = tradeRoutes();
+    double most = 1.0;
+    for (double[] r : routes.values()) most = Math.max(most, r[4]);
+    for (double[] r : routes.values())
+    {
+      Coordinate from = tm.getCoordinate((int)r[0], (int)r[1]);
+      Coordinate to = tm.getCoordinate((int)r[2], (int)r[3]);
+      State a = tm.getState(from), b = tm.getState(to);
+      Color color = a == null || b == null ? STATELESS : a == b ? DOMESTIC : FOREIGN;
+      float width = routeWidth(r[4], most);
+      boolean picked = picked_route != null && picked_route[0] == from && picked_route[1] == to;
+      double[][] line = routeLine(pathOf(from, to), scale);
+      if (picked)
+      {
+        // A dark halo around the picked route
+        g.setColor(new Color(0, 0, 0, 200));
+        g.setStroke(new BasicStroke(width + 5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g.draw(polyline(line, line.length));
+      }
+      drawRoute(g, line, width, color);
+    }
+    // Carts on the road: a dot part way along, by how far they've come
+    for (Trade.Shipment sh : tm.getTrade().getInTransit())
+    {
+      double[] c = cartPoint(sh, scale);
+      int cx = (int)c[0], cy = (int)c[1];
+      int dot = cartSize(scale);
+      if (sh == picked_cart)
+      {
+        // A ring around the picked cart
+        dot += 6;
+        g.setColor(Color.BLACK);
+        g.setStroke(new BasicStroke(3f));
+        g.drawOval(cx - dot / 2 - 3, cy - dot / 2 - 3, dot + 6, dot + 6);
+      }
+      g.setColor(new Color(255, 210, 60));
+      g.fillOval(cx - dot / 2, cy - dot / 2, dot, dot);
+      g.setColor(Color.BLACK);
+      g.setStroke(new BasicStroke(1f));
+      g.drawOval(cx - dot / 2, cy - dot / 2, dot, dot);
+    }
+    // Settlement names
+    g.setFont(new Font("SansSerif", Font.PLAIN, Math.max(10, Math.min(12, scale - 6))));
+    FontMetrics fm = g.getFontMetrics();
+    int map_width = tm.getWidth() * scale;
+    for (Settlement st : tm.getSettlementGroups())
+    {
+      String label = st.getName();
+      int w = fm.stringWidth(label);
+      int x = Math.max(3, Math.min(map_width - w - 3, st.getSeat().x * scale + scale / 2 - w / 2));
+      int y = st.getSeat().y * scale - 4;
+      if (y - fm.getAscent() < 0) y = st.getSeat().y * scale + scale + fm.getAscent() + 2;
+      g.setColor(new Color(255, 255, 255, 200));
+      g.fillRoundRect(x - 3, y - fm.getAscent(), w + 6, fm.getAscent() + fm.getDescent(), 6, 6);
+      g.setColor(Color.BLACK);
+      g.drawString(label, x, y);
+    }
+    drawTradeLegend(g, scale);
+    g.setStroke(old_stroke);
+    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, old_aa);
+  }
+
+  // How thick a route worth 'value' is drawn, 'most' being the busiest
+  private static float routeWidth(double value, double most)
+  {
+    return (float)(1.5 + 7.0 * Math.sqrt(value / Math.max(1.0, most)));
+  }
+
+  // The tiles a route from 'a' to 'b' goes through now (see Trade.route)
+  private java.util.List<Coordinate> pathOf(Coordinate a, Coordinate b)
+  {
+    return tm.getTrade().route(tm, a, b).path;
+  }
+
+  // The tiles a cart goes through (carts from before roads go straight)
+  private static java.util.List<Coordinate> pathOf(Trade.Shipment sh)
+  {
+    return sh.path != null ? sh.path : Arrays.asList(sh.from, sh.to);
+  }
+
+  // Weeks a cart's trip takes, and the week it set out
+  private static long[] tripOf(Trade.Shipment sh)
+  {
+    long weeks = sh.set_out >= 0 ? Math.max(1, sh.arrives - sh.set_out)
+                                 : Math.max(1, (long)Math.ceil(sh.from.distance(sh.to) / Trade.TRAVEL_TILES_PER_WEEK));
+    return new long[] { weeks, sh.arrives - weeks };
+  }
+
+  // Where a cart is drawn: part way along its path, by how far it's come
+  //  (half way through each week it's on the road)
+  private static double[] cartPoint(Trade.Shipment sh, int scale)
+  {
+    long[] trip = tripOf(sh);
+    double done = Math.max(0.0, Math.min(1.0, (Sim.getTick() - trip[1] + 0.5) / trip[0]));
+    return along(routeLine(pathOf(sh), scale), done);
+  }
+
+  // The line drawn for a path, in pixels: through its tiles' centres, a
+  //  little to the right of the way it goes (so the two directions of a
+  //  route sit side by side), and pulled in off the settlements at its ends
+  private static double[][] routeLine(java.util.List<Coordinate> path, int scale)
+  {
+    int n = path.size();
+    double[][] c = new double[n][2];
+    for (int i = 0; i < n; i++)
+    {
+      c[i][0] = path.get(i).x * scale + scale / 2.0;
+      c[i][1] = path.get(i).y * scale + scale / 2.0;
+    }
+    double side = Math.max(3.0, scale / 4.0);
+    double[][] out = new double[n][2];
+    for (int i = 0; i < n; i++)
+    {
+      int a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1);
+      double dx = c[b][0] - c[a][0], dy = c[b][1] - c[a][1], len = Math.max(1e-9, Math.hypot(dx, dy));
+      out[i][0] = c[i][0] - dy / len * side;
+      out[i][1] = c[i][1] + dx / len * side;
+    }
+    if (n >= 2)
+    {
+      pullIn(out, 0, 1, scale);
+      pullIn(out, n - 1, n - 2, scale);
+    }
+    return out;
+  }
+
+  // Move point 'i' towards point 'j' by part of a tile (at most half way)
+  private static void pullIn(double[][] pts, int i, int j, int scale)
+  {
+    double dx = pts[j][0] - pts[i][0], dy = pts[j][1] - pts[i][1], len = Math.hypot(dx, dy);
+    if (len <= 1e-9) return;
+    double by = Math.min(len / 2.0, scale * 0.45);
+    pts[i][0] += dx / len * by;
+    pts[i][1] += dy / len * by;
+  }
+
+  // The point a fraction 't' of the way along a line
+  private static double[] along(double[][] pts, double t)
+  {
+    double total = 0.0;
+    for (int i = 1; i < pts.length; i++) total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    double want = total * t;
+    for (int i = 1; i < pts.length; i++)
+    {
+      double seg = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      if (want <= seg || i == pts.length - 1)
+      {
+        double f = seg <= 1e-9 ? 0.0 : Math.min(1.0, want / seg);
+        return new double[] { pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * f, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * f };
+      }
+      want -= seg;
+    }
+    return pts[pts.length - 1].clone();
+  }
+
+  // The first 'n' points of a line as a shape to draw
+  private static java.awt.geom.Path2D polyline(double[][] pts, int n)
+  {
+    java.awt.geom.Path2D.Double path = new java.awt.geom.Path2D.Double();
+    path.moveTo(pts[0][0], pts[0][1]);
+    for (int i = 1; i < n; i++) path.lineTo(pts[i][0], pts[i][1]);
+    return path;
+  }
+
+  private static int cartSize(int scale)
+  {
+    return Math.max(6, scale / 3);
+  }
+
+  // Distance from point (px, py) to the segment a-b
+  private static double toSegment(double px, double py, double[] a, double[] b)
+  {
+    double dx = b[0] - a[0], dy = b[1] - a[1];
+    double len2 = dx * dx + dy * dy;
+    double t = len2 <= 0 ? 0 : Math.max(0.0, Math.min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / len2));
+    return Math.hypot(px - (a[0] + t * dx), py - (a[1] + t * dy));
+  }
+
+  // Trade view: a cart or route at pixel (px, py), if any; carts first.
+  //  Returns true if something was picked.
+  private boolean pickTrade(int px, int py)
+  {
+    int scale = tileSize();
+    double best = Double.MAX_VALUE;
+    Trade.Shipment cart = null;
+    for (Trade.Shipment sh : tm.getTrade().getInTransit())
+    {
+      double[] c = cartPoint(sh, scale);
+      double d = Math.hypot(px - c[0], py - c[1]);
+      if (d <= cartSize(scale) / 2.0 + 3 && d < best)
+      {
+        best = d;
+        cart = sh;
+      }
+    }
+    if (cart != null)
+    {
+      picked_cart = cart;
+      picked_route = null;
+      return true;
+    }
+    Map<String, double[]> routes = tradeRoutes();
+    double most = 1.0;
+    for (double[] r : routes.values()) most = Math.max(most, r[4]);
+    double[] hit = null;
+    best = Double.MAX_VALUE;
+    for (double[] r : routes.values())
+    {
+      Coordinate from = tm.getCoordinate((int)r[0], (int)r[1]), to = tm.getCoordinate((int)r[2], (int)r[3]);
+      double[][] line = routeLine(pathOf(from, to), scale);
+      double d = Double.MAX_VALUE;
+      for (int i = 1; i < line.length; i++) d = Math.min(d, toSegment(px, py, line[i - 1], line[i]));
+      if (d <= routeWidth(r[4], most) / 2.0 + 3 && d < best)
+      {
+        best = d;
+        hit = r;
+      }
+    }
+    if (hit != null)
+    {
+      picked_route = new Coordinate[] { tm.getCoordinate((int)hit[0], (int)hit[1]), tm.getCoordinate((int)hit[2], (int)hit[3]) };
+      picked_cart = null;
+      return true;
+    }
+    return false;
+  }
+
+  // A route along 'line', with an arrow head at its end
+  private static void drawRoute(Graphics2D g, double[][] line, float width, Color color)
+  {
+    int n = line.length;
+    double[] end = line[n - 1], before = line[n - 2];
+    double dx = end[0] - before[0], dy = end[1] - before[1], len = Math.max(1.0, Math.hypot(dx, dy));
+    double ux = dx / len, uy = dy / len;
+    double head = Math.max(8.0, width * 2.2);
+    g.setColor(new Color(color.getRed(), color.getGreen(), color.getBlue(), 200));
+    g.setStroke(new BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+    // The line stops short of the arrow head
+    double[][] body = new double[n][];
+    for (int i = 0; i < n; i++) body[i] = line[i].clone();
+    double back = Math.min(head * 0.8, len * 0.9);
+    body[n - 1][0] -= ux * back;
+    body[n - 1][1] -= uy * back;
+    g.draw(polyline(body, n));
+    Polygon arrow = new Polygon();
+    arrow.addPoint((int)end[0], (int)end[1]);
+    arrow.addPoint((int)(end[0] - ux * head - uy * head * 0.55), (int)(end[1] - uy * head + ux * head * 0.55));
+    arrow.addPoint((int)(end[0] - ux * head + uy * head * 0.55), (int)(end[1] - uy * head - ux * head * 0.55));
+    g.fillPolygon(arrow);
+  }
+
+  private void drawTradeLegend(Graphics2D g, int scale)
+  {
+    String[] labels = { "Within a state", "Between states", "Independent", "Cart on the road",
+                        "Grows more food than it eats", "Fed by its settlement" };
+    g.setFont(new Font("SansSerif", Font.PLAIN, 11));
+    FontMetrics fm = g.getFontMetrics();
+    int w = 0;
+    for (String l : labels) w = Math.max(w, fm.stringWidth(l));
+    int row = fm.getHeight() + 2;
+    int box_w = w + 40, box_h = row * labels.length + 8;
+    // Below the map if there's room, else in its bottom-right corner
+    int map_h = tm.getHeight() * scale;
+    int x = 6, y = map_h + 8;
+    if (canvas == null || y + box_h > canvas.getHeight())
+    {
+      x = tm.getWidth() * scale - box_w - 6;
+      y = map_h - box_h - 6;
+    }
+    g.setColor(new Color(255, 255, 255, 225));
+    g.fillRoundRect(x, y, box_w, box_h, 8, 8);
+    g.setColor(new Color(80, 80, 80));
+    g.setStroke(new BasicStroke(1f));
+    g.drawRoundRect(x, y, box_w, box_h, 8, 8);
+    for (int i = 0; i < labels.length; i++)
+    {
+      int ly = y + 6 + i * row + fm.getAscent();
+      int sx = x + 8, sy = ly - fm.getAscent() / 2 - 1;
+      if (i < 3)
+      {
+        g.setColor(i == 0 ? DOMESTIC : i == 1 ? FOREIGN : STATELESS);
+        g.setStroke(new BasicStroke(3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g.drawLine(sx, sy, sx + 20, sy);
+      }
+      else if (i == 3)
+      {
+        g.setColor(new Color(255, 210, 60));
+        g.fillOval(sx + 6, sy - 4, 8, 8);
+        g.setColor(Color.BLACK);
+        g.setStroke(new BasicStroke(1f));
+        g.drawOval(sx + 6, sy - 4, 8, 8);
+      }
+      else
+      {
+        g.setColor(i == 4 ? FEEDS : FED);
+        g.fillRect(sx + 4, sy - 5, 12, 10);
+      }
+      g.setColor(Color.BLACK);
+      g.drawString(labels[i], sx + 28, ly);
+    }
+  }
+
+  // The edge of tile (x, y) on side 'd' ({0,-1} north, {0,1} south, ...)
+  private static void drawEdge(Graphics2D g, int x, int y, int[] d, int scale)
+  {
+    int x0 = x * scale, y0 = y * scale, x1 = x0 + scale, y1 = y0 + scale;
+    if (d[1] == -1) g.drawLine(x0, y0, x1, y0);
+    if (d[1] == 1) g.drawLine(x0, y1, x1, y1);
+    if (d[0] == -1) g.drawLine(x0, y0, x0, y1);
+    if (d[0] == 1) g.drawLine(x1, y0, x1, y1);
+  }
+
+  // Settlements view: each settlement's name by its seat
+  private void drawSettlementNames(Graphics2D g)
+  {
+    int scale = tileSize();
+    Object old_aa = g.getRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING);
+    g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+    g.setFont(new Font("SansSerif", Font.BOLD, Math.max(11, Math.min(15, scale - 4))));
+    FontMetrics fm = g.getFontMetrics();
+    // Each settlement's outline: a dark edge wherever a tile of it meets one
+    //  that isn't
+    Stroke old_stroke = g.getStroke();
+    g.setStroke(new BasicStroke(2));
+    g.setColor(new Color(30, 30, 30));
+    for (Settlement s : tm.getSettlementGroups())
+    {
+      for (Tile t : s.getTiles())
+      {
+        Coordinate c = t.getCoordinate();
+        int x0 = c.x * scale, y0 = c.y * scale, x1 = x0 + scale, y1 = y0 + scale;
+        if (tm.settlementOf(tm.getCoordinate(c.x, c.y - 1)) != s) g.drawLine(x0, y0, x1, y0);
+        if (tm.settlementOf(tm.getCoordinate(c.x, c.y + 1)) != s) g.drawLine(x0, y1, x1, y1);
+        if (tm.settlementOf(tm.getCoordinate(c.x - 1, c.y)) != s) g.drawLine(x0, y0, x0, y1);
+        if (tm.settlementOf(tm.getCoordinate(c.x + 1, c.y)) != s) g.drawLine(x1, y0, x1, y1);
+      }
+    }
+    g.setStroke(old_stroke);
+    int map_width = tm.getWidth() * scale;
+    for (Settlement s : tm.getSettlementGroups())
+    {
+      String label = s.getName();
+      int x = s.getSeat().x * scale + scale / 2 - fm.stringWidth(label) / 2;
+      // Kept inside the map
+      x = Math.max(3, Math.min(map_width - fm.stringWidth(label) - 3, x));
+      int y = s.getSeat().y * scale - 4;
+      if (y - fm.getAscent() < 0) y = s.getSeat().y * scale + scale + fm.getAscent() + 2;
+      int w = fm.stringWidth(label);
+      g.setColor(new Color(255, 255, 255, 210));
+      g.fillRoundRect(x - 3, y - fm.getAscent(), w + 6, fm.getAscent() + fm.getDescent(), 6, 6);
+      g.setColor(Color.BLACK);
+      g.drawString(label, x, y);
+    }
+    g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, old_aa);
   }
 
   // Settlement Score view colors: red (poor) through yellow to green (good).
@@ -663,7 +1262,15 @@ public class Panel extends JPanel implements ActionListener
   private void refreshInfo()
   {
     String html;
-    if (selected == null)
+    if (map == MapType.TRADE && picked_cart != null)
+    {
+      html = cartDetails(picked_cart);
+    }
+    else if (map == MapType.TRADE && picked_route != null)
+    {
+      html = routeDetails(picked_route[0], picked_route[1]);
+    }
+    else if (selected == null)
     {
       html = "<p>Click a tile on the map to see its details.</p>"
            + "<p>What is shown depends on the view picked at the top.</p>";
@@ -672,7 +1279,28 @@ public class Panel extends JPanel implements ActionListener
     {
       Tile tile = tm.getTile(selected);
       StringBuilder sb = new StringBuilder();
+      State realm = tm.getState(selected);
+      if (map == MapType.STATE && realm != null && !realm.getMembers().isEmpty())
+      {
+        sb.append("<h2 style='margin-bottom:0'>").append(swatch(realm.getColor())).append(" ")
+          .append(escape(realm.getName())).append("</h2>");
+        Settlement here = tile.getSettlement();
+        sb.append("<p style='margin-top:2px;color:#666666'>").append(titleCase(realm.getType().name())).append(" of ")
+          .append(realm.getMembers().size()).append(realm.getMembers().size() == 1 ? " settlement" : " settlements")
+          .append(" &middot; clicked tile (").append(selected.x).append(", ").append(selected.y).append(")")
+          .append(here != null ? " in " + escape(here.getName()) : "").append("</p>");
+      }
+      else if ((map == MapType.SETTLEMENT || map == MapType.TRADE) && tile.getSettlement() != null)
+      {
+        sb.append("<h2 style='margin-bottom:0'>").append(escape(tile.getSettlement().getName())).append("</h2>");
+        sb.append("<p style='margin-top:2px;color:#666666'>Settlement of ").append(tile.getSettlement().getTiles().size())
+          .append(tile.getSettlement().getTiles().size() == 1 ? " tile" : " tiles").append(" &middot; clicked tile (")
+          .append(selected.x).append(", ").append(selected.y).append(")</p>");
+      }
+      else
       sb.append("<h2 style='margin-bottom:0'>Tile (").append(selected.x).append(", ").append(selected.y).append(")</h2>");
+      if (((map != MapType.SETTLEMENT && map != MapType.TRADE) || tile.getSettlement() == null)
+          && (map != MapType.STATE || realm == null || realm.getMembers().isEmpty()))
       sb.append("<p style='margin-top:2px;color:#666666'>").append(titleCase(tile.getTileType().name()))
         .append(" &middot; ").append(viewName()).append(" view</p>");
       switch (map)
@@ -689,12 +1317,28 @@ public class Panel extends JPanel implements ActionListener
         case SITE:
           appendSite(sb, tile);
           break;
+        case SETTLEMENT:
+          appendSettlement(sb, tile);
+          break;
+        case TRADE:
+          appendTradeView(sb, tile);
+          break;
+        case ROADS:
+          appendRoads(sb, tile);
+          break;
         default:
           appendOverview(sb, tile);
           break;
       }
       appendExpeditions(sb);
-      appendProjects(sb, tile);
+      if (map == MapType.SETTLEMENT && tile.getSettlement() != null)
+      {
+        for (Tile t : tile.getSettlement().getTiles()) appendProjects(sb, t.getCoordinate());
+      }
+      else
+      {
+        appendProjects(sb, selected);
+      }
       html = sb.toString();
     }
     info.setText("<html><head><style>"
@@ -793,10 +1437,13 @@ public class Panel extends JPanel implements ActionListener
   private void appendMarket(StringBuilder sb, Tile tile)
   {
     if (!tm.isSettlement(selected) || tile.getPopulation().getPopulation() == 0) return;
+    MarketPlace place = tile.marketPlace();
     Market m = tile.getMarket();
-    sb.append("<h3>Market</h3><table>");
+    Settlement g = tile.getSettlement();
+    sb.append("<h3>Market").append(g != null && g.getTiles().size() > 1 ? " (all of " + escape(g.getName()) + ")" : "")
+      .append("</h3><table>");
     row(sb, "Village purse", String.format("%,.0f bread (takes about %,.0f a week)",
-      m.commons(tile, Resource.BREAD), m.getVillageIncome()));
+      m.commons(place, Resource.BREAD), m.getVillageIncome()));
     sb.append("</table><table><tr><th align=left>Good</th><th align=right>Price</th>"
       + "<th align=right>Offered</th><th align=right>Wanted</th><th align=right>Sold</th></tr>");
     for (Resource r : Resource.values())
@@ -814,7 +1461,7 @@ public class Panel extends JPanel implements ActionListener
       + "<th align=right>Fed by others</th><th align=right>Purse</th></tr>");
     for (Occupation o : Occupation.values())
     {
-      int n = tile.getPopulation().queryNumOfOccupation(o);
+      int n = place.countOf(o);
       if (n <= 0) continue;
       double bread = m.held(o, Resource.BREAD);
       String purse = bread < 0 ? String.format("<span style='color:#c62828'>owes %,.0f</span>", -bread)
@@ -833,6 +1480,8 @@ public class Panel extends JPanel implements ActionListener
   {
     if (!tm.isSettlement(selected)) return;
     Trade trade = tm.getTrade();
+    // A settlement trades as one, from its seat
+    Coordinate here = tm.seatOf(selected);
     ArrayList<String> lines = new ArrayList<String>();
     if (tile.getSpecialty() != null)
     {
@@ -847,7 +1496,7 @@ public class Panel extends JPanel implements ActionListener
     }
     for (Trade.Shipment s : trade.getInTransit())
     {
-      if (s.to != selected) continue;
+      if (s.to != here) continue;
       lines.add(String.format("On the way from %s: %s (week %d)", s.from, s.goods, s.arrives));
     }
     if (tile.getFoodExportsPerWeek() >= 1.0)
@@ -857,11 +1506,11 @@ public class Panel extends JPanel implements ActionListener
     for (Map.Entry<String, Map<Resource, Integer>> e : trade.getYearSold().entrySet())
     {
       String[] ends = e.getKey().split(">");
-      if (ends[0].equals(selected.toString()))
+      if (ends[0].equals(here.toString()))
       {
         lines.add("Sold to " + ends[1] + " this year: " + e.getValue());
       }
-      else if (ends[1].equals(selected.toString()))
+      else if (ends[1].equals(here.toString()))
       {
         lines.add("Bought from " + ends[0] + " this year: " + e.getValue());
       }
@@ -870,6 +1519,458 @@ public class Panel extends JPanel implements ActionListener
     sb.append("<h3>Trade</h3><table>");
     for (String l : lines) sb.append("<tr><td>").append(l).append("</td></tr>");
     sb.append("</table>");
+  }
+
+  // STATE view: a state and everything it rules ('here': the settlement
+  //  that was clicked, shown in bold)
+  private void appendRealm(StringBuilder sb, State realm, Settlement here)
+  {
+    java.util.List<Settlement> members = new ArrayList<Settlement>(realm.getMembers());
+    members.sort((a, b) -> b.getPopulation() - a.getPopulation());
+    int people = 0, children = 0, cap = 0, tiles = 0, fields = 0, field_cap = 0, need = 0, food = 0;
+    double purses = 0.0;
+    Map<Integer, Integer> levels = new TreeMap<Integer, Integer>();
+    Map<Occupation, Integer> jobs = new EnumMap<Occupation, Integer>(Occupation.class);
+    Map<Resource, Integer> stock = new EnumMap<Resource, Integer>(Resource.class);
+    for (Settlement g : members)
+    {
+      people += g.getPopulation();
+      children += g.getChildCount();
+      cap += g.getPopulationCap();
+      tiles += g.getTiles().size();
+      need += g.getBreadNeededPerWeek();
+      food += g.getResourceQuantity(Resource.BREAD) + g.getResourceQuantity(Resource.MEAT);
+      purses += g.getMarket().commons(g, Resource.BREAD);
+      for (Tile t : g.getTiles())
+      {
+        fields += (int)t.getFields();
+        field_cap += t.getFieldCapacity();
+        levels.merge(t.getInfrastructureLevel(), 1, Integer::sum);
+      }
+      for (Occupation o : Occupation.values())
+      {
+        int n = g.countOf(o);
+        if (n > 0) jobs.merge(o, n, Integer::sum);
+      }
+      for (Map.Entry<Resource, Integer> e : g.getStore().entrySet()) stock.merge(e.getKey(), e.getValue(), Integer::sum);
+    }
+    StringBuilder lv = new StringBuilder();
+    for (Map.Entry<Integer, Integer> e : levels.entrySet())
+    {
+      if (lv.length() > 0) lv.append(", ");
+      lv.append(e.getValue()).append(" at ").append(e.getKey());
+    }
+    Settlement capital = realm.getCapital();
+    sb.append("<table>");
+    row(sb, "Capital", capital == null ? "None" : escape(capital.getName()) + " " + capital.getSeat());
+    row(sb, "Founded", realm.getFounded() <= 0 ? "Before records" : "Year " + (realm.getFounded() / Sim.WEEKS_PER_YEAR)
+      + ", week " + (realm.getFounded() % Sim.WEEKS_PER_YEAR + 1));
+    row(sb, "Population", String.format("%,d (%,d adults, %,d children)", people, people - children, children));
+    row(sb, "Room for", String.format("%,d people", cap));
+    row(sb, "Land", String.format("%,d tiles ruled, %,d of them settled", tm.territorySize(realm), tiles));
+    row(sb, "Infrastructure", lv.toString());
+    if (field_cap > 0) row(sb, "Fields", String.format("%,d of %,d cleared", fields, field_cap));
+    row(sb, "Food", need > 0 ? String.format("%,d (%.1f weeks)", food, (double)food / need) : String.format("%,d", food));
+    row(sb, "Village purses", String.format("%,.0f bread", purses));
+    row(sb, "Policies", "None yet: each settlement governs itself");
+    sb.append("</table>");
+
+    sb.append("<h3>Settlements</h3><table><tr><th align=left>Name</th><th align=right>Tiles</th>"
+      + "<th align=right>People</th><th align=right>Top level</th><th align=right>Food (weeks)</th><th align=right>Wheat</th></tr>");
+    for (Settlement g : members)
+    {
+      String name = escape(g.getName()) + (g == capital ? " (capital)" : "");
+      if (g == here) name = "<b>" + name + "</b>";
+      int n = g.getBreadNeededPerWeek();
+      double weeks = n > 0 ? (double)(g.getResourceQuantity(Resource.BREAD) + g.getResourceQuantity(Resource.MEAT)) / n : 0.0;
+      sb.append(String.format("<tr><td>%s</td><td align=right>%d</td><td align=right>%,d</td><td align=right>%d</td>"
+        + "<td align=right>%.1f</td><td align=right>%.2f</td></tr>",
+        name, g.getTiles().size(), g.getPopulation(), g.getHighestLevel(), weeks, g.getMarket().price(Resource.WHEAT)));
+    }
+    sb.append("</table>");
+
+    sb.append("<h3>Jobs</h3><table>");
+    for (Map.Entry<Occupation, Integer> e : jobs.entrySet()) row(sb, titleCase(e.getKey().name()), String.format("%,d", e.getValue()));
+    sb.append("</table>");
+
+    sb.append("<h3>Stockpiles (all settlements)</h3><table>");
+    for (Map.Entry<Resource, Integer> e : stock.entrySet())
+    {
+      if (e.getValue() != 0) row(sb, resourceName(e.getKey()), String.format("%,d", e.getValue()));
+    }
+    sb.append("</table>");
+  }
+
+  // TRADE view: the clicked tile's food, its settlement's trade with other
+  //  settlements in the last year (by partner and good), carts on the road,
+  //  and its state's trade within and beyond its borders
+  private void appendTradeView(StringBuilder sb, Tile tile)
+  {
+    Settlement g = tile.getSettlement();
+    if (g == null)
+    {
+      sb.append("<p>Nobody lives here. Click a settlement to see its trade.</p>");
+      appendTradeSummary(sb);
+      return;
+    }
+    double grown = tile.getFoodGrown(), eaten = tile.getFoodEaten();
+    sb.append("<table>");
+    row(sb, "Settlement", escape(g.getName()) + (g.getState() != null ? " (" + escape(g.getState().getName()) + ")" : " (independent)"));
+    row(sb, "This tile grows", String.format("%,.0f food a week (wheat and meat)", grown));
+    row(sb, "Its people eat", String.format("%,.0f a week", eaten));
+    row(sb, "So it", grown >= eaten ? String.format("feeds others in %s: %,.0f a week spare", escape(g.getName()), grown - eaten)
+                                    : String.format("is fed by the rest of %s: %,.0f a week", escape(g.getName()), eaten - grown));
+    sb.append("</table>");
+
+    // Within the settlement: which tiles feed which
+    if (g.getTiles().size() > 1)
+    {
+      int feeders = 0, fed = 0;
+      double spare = 0.0, short_by = 0.0;
+      for (Tile t : g.getTiles())
+      {
+        double d = t.getFoodGrown() - t.getFoodEaten();
+        if (d >= 0) { feeders++; spare += d; } else { fed++; short_by -= d; }
+      }
+      sb.append("<h3>Inside ").append(escape(g.getName())).append("</h3><table>");
+      row(sb, "Tiles that feed others", String.format("%d (%,.0f food a week spare)", feeders, spare));
+      row(sb, "Tiles fed by them", String.format("%d (%,.0f a week short)", fed, short_by));
+      Market m = g.getMarket();
+      double traded = 0.0;
+      for (Map.Entry<Resource, Double> e : m.getSold().entrySet()) traded += e.getValue() * m.price(e.getKey());
+      row(sb, "Market last week", String.format("%,.0f bread worth of goods sold", traded));
+      sb.append("</table>");
+    }
+
+    // With other settlements, last year
+    Coordinate seat = g.getSeat();
+    Map<String, Map<Resource, Integer>> sold = new TreeMap<String, Map<Resource, Integer>>();
+    Map<String, Map<Resource, Integer>> bought = new TreeMap<String, Map<Resource, Integer>>();
+    double out_value = 0.0, in_value = 0.0;
+    for (Trade.Sale sale : tm.getTrade().getHistory())
+    {
+      if (sale.from == seat)
+      {
+        sold.computeIfAbsent(partnerName(sale.to), k -> new EnumMap<Resource, Integer>(Resource.class)).merge(sale.good, sale.qty, Integer::sum);
+        out_value += sale.value();
+      }
+      else if (sale.to == seat)
+      {
+        bought.computeIfAbsent(partnerName(sale.from), k -> new EnumMap<Resource, Integer>(Resource.class)).merge(sale.good, sale.qty, Integer::sum);
+        in_value += sale.value();
+      }
+    }
+    sb.append("<h3>With other settlements (last 52 weeks)</h3>");
+    if (sold.isEmpty() && bought.isEmpty())
+    {
+      sb.append("<p>No trade.</p>");
+    }
+    else
+    {
+      sb.append("<table>");
+      row(sb, "Sold", String.format("%,.0f bread worth", out_value));
+      row(sb, "Bought", String.format("%,.0f bread worth", in_value));
+      for (Map.Entry<String, Map<Resource, Integer>> e : sold.entrySet()) row(sb, "To " + e.getKey(), goodsList(e.getValue()));
+      for (Map.Entry<String, Map<Resource, Integer>> e : bought.entrySet()) row(sb, "From " + e.getKey(), goodsList(e.getValue()));
+      sb.append("</table>");
+    }
+    ArrayList<String> carts = new ArrayList<String>();
+    for (Trade.Shipment sh : tm.getTrade().getInTransit())
+    {
+      if (sh.to != seat && sh.from != seat) continue;
+      long weeks = Math.max(0, sh.arrives - Sim.getTick());
+      carts.add((sh.to == seat ? "From " + partnerName(sh.from) : "To " + partnerName(sh.to)) + ": " + goodsList(sh.goods)
+        + ", " + (weeks <= 1 ? "arriving next week" : "arriving in " + weeks + " weeks"));
+    }
+    if (!carts.isEmpty())
+    {
+      sb.append("<h3>On the road</h3><table>");
+      for (String c : carts) sb.append("<tr><td>").append(c).append("</td></tr>");
+      sb.append("</table>");
+    }
+    appendTradeSummary(sb);
+  }
+
+  // "Year Y, Week W" for week 'tick'
+  private static String dateOf(long tick)
+  {
+    return "Year " + (tick / Sim.WEEKS_PER_YEAR) + ", Week " + (tick % Sim.WEEKS_PER_YEAR + 1);
+  }
+
+  // "Halfield (Kingdom of Halfield)"
+  private String placeName(Coordinate c)
+  {
+    Settlement g = tm.settlementOf(c);
+    State st = tm.getState(c);
+    String name = g == null ? c.toString() + " (no longer settled)" : escape(g.getName());
+    return name + (g == null ? "" : st == null ? " (independent)" : " (" + escape(st.getName()) + ")");
+  }
+
+  private String routeKind(Coordinate a, Coordinate b)
+  {
+    State sa = tm.getState(a), sb = tm.getState(b);
+    if (sa == null || sb == null) return "Involves an independent settlement";
+    if (sa == sb) return "Within " + escape(sa.getName());
+    return "Between " + escape(sa.getName()) + " and " + escape(sb.getName());
+  }
+
+  private static double goodsValue(Map<Resource, Integer> goods)
+  {
+    double v = 0.0;
+    for (Map.Entry<Resource, Integer> e : goods.entrySet()) v += e.getValue() * Trade.VALUE.getOrDefault(e.getKey(), 0.0);
+    return v;
+  }
+
+  // Trade view: a trade route clicked on the map, from 'a' (selling) to 'b'
+  private String routeDetails(Coordinate a, Coordinate b)
+  {
+    StringBuilder sb = new StringBuilder();
+    sb.append("<h2 style='margin-bottom:0'>Trade route</h2>");
+    sb.append("<p style='margin-top:2px;color:#666666'>").append(routeKind(a, b)).append("</p>");
+    Trade.Route way = tm.getTrade().route(tm, a, b);
+    double use = 0.0, unworn = 0.0;
+    for (int i = 1; i < way.path.size(); i++)
+    {
+      Tile t = tm.getTile(way.path.get(i));
+      use += t.getRoadUse();
+      unworn += Tile.travelTime(t.getTileType(), 1.0, t.getInfrastructureLevel());
+    }
+    int steps = Math.max(1, way.path.size() - 1);
+    sb.append("<table>");
+    row(sb, "Seller", placeName(a));
+    row(sb, "Buyer", placeName(b));
+    row(sb, "Way", way.by_land ? String.format("%d tiles by land (%.1f as the crow flies)", steps, a.distance(b))
+                               : String.format("No way by land: %.1f tiles straight", a.distance(b)));
+    row(sb, "Trip", String.format("%d %s by cart (%.0f minutes of travel)", way.weeks, way.weeks == 1 ? "week" : "weeks", way.minutes));
+    if (way.by_land && unworn > 0)
+    {
+      double saved = 1.0 - way.minutes / Math.max(1e-9, unworn);
+      row(sb, "Road", String.format("%,.0f use on average; %.0f%% quicker than unworn land", use / steps, Math.max(0.0, saved * 100)));
+    }
+    sb.append("</table>");
+
+    Map<Resource, Integer> goods = new EnumMap<Resource, Integer>(Resource.class);
+    Map<Resource, Integer> paid = new EnumMap<Resource, Integer>(Resource.class);
+    int loads = 0;
+    double value = 0.0;
+    long first = -1, last = -1;
+    for (Trade.Sale sale : tm.getTrade().getHistory())
+    {
+      if (sale.from != a || sale.to != b) continue;
+      loads++;
+      value += sale.value();
+      goods.merge(sale.good, sale.qty, Integer::sum);
+      for (Map.Entry<Resource, Integer> e : sale.payment.entrySet()) paid.merge(e.getKey(), e.getValue(), Integer::sum);
+      if (first < 0) first = sale.tick;
+      last = sale.tick;
+    }
+    sb.append("<h3>Last 52 weeks</h3><table>");
+    row(sb, "Loads sold", String.format("%,d", loads));
+    row(sb, "Goods", goods.isEmpty() ? "None" : goodsList(goods));
+    row(sb, "Worth", String.format("%,.0f bread", value));
+    row(sb, "Paid with", paid.isEmpty() ? "Nothing" : goodsList(paid));
+    if (first >= 0)
+    {
+      row(sb, "First sale", dateOf(first));
+      row(sb, "Latest sale", dateOf(last));
+    }
+    sb.append("</table>");
+
+    ArrayList<String> carts = new ArrayList<String>();
+    for (Trade.Shipment sh : tm.getTrade().getInTransit())
+    {
+      boolean out = sh.from == a && sh.to == b, back = sh.from == b && sh.to == a;
+      if (!out && !back) continue;
+      long left = Math.max(0, sh.arrives - Sim.getTick());
+      carts.add((out ? "To " : "Back to ") + escape(tm.settlementOf(sh.to) != null ? tm.settlementOf(sh.to).getName() : sh.to.toString())
+        + ": " + goodsList(sh.goods) + ", " + (left <= 1 ? "arriving next week" : "arriving in " + left + " weeks"));
+    }
+    sb.append("<h3>On the road now</h3>");
+    if (carts.isEmpty()) sb.append("<p>None</p>");
+    else
+    {
+      sb.append("<table>");
+      for (String c : carts) sb.append("<tr><td>").append(c).append("</td></tr>");
+      sb.append("</table>");
+    }
+
+    // The same two the other way round
+    Map<Resource, Integer> back_goods = new EnumMap<Resource, Integer>(Resource.class);
+    double back_value = 0.0;
+    for (Trade.Sale sale : tm.getTrade().getHistory())
+    {
+      if (sale.from != b || sale.to != a) continue;
+      back_goods.merge(sale.good, sale.qty, Integer::sum);
+      back_value += sale.value();
+    }
+    sb.append("<h3>The other way</h3><p>");
+    sb.append(back_goods.isEmpty() ? "Nothing sold the other way in the last 52 weeks."
+      : String.format("%s sold %s (%,.0f bread worth)", partnerName(b), goodsList(back_goods), back_value));
+    sb.append("</p><p style='color:#666666'>Click a tile to go back to tile details.</p>");
+    return sb.toString();
+  }
+
+  // Trade view: a cart clicked on the map
+  private String cartDetails(Trade.Shipment sh)
+  {
+    StringBuilder sb = new StringBuilder();
+    boolean arrived = !tm.getTrade().getInTransit().contains(sh);
+    long set_out = tripOf(sh)[1];
+    // Which sale it's part of: the goods (seller to buyer) or the payment
+    //  (buyer to seller), sold the week it set out
+    String what = "Goods or payment for a sale";
+    for (Trade.Sale sale : tm.getTrade().getHistory())
+    {
+      if (sale.tick != set_out) continue;
+      if (sale.from == sh.from && sale.to == sh.to && sh.goods.containsKey(sale.good))
+      {
+        what = String.format("Goods sold by %s to %s", partnerName(sale.from), partnerName(sale.to));
+        break;
+      }
+      if (sale.from == sh.to && sale.to == sh.from && sale.payment.equals(sh.goods))
+      {
+        what = String.format("Payment from %s for %,d %s bought from %s", partnerName(sale.to), sale.qty,
+          resourceName(sale.good).toLowerCase(), partnerName(sale.from));
+        break;
+      }
+    }
+    sb.append("<h2 style='margin-bottom:0'>Cart on the road</h2>");
+    sb.append("<p style='margin-top:2px;color:#666666'>").append(routeKind(sh.from, sh.to)).append("</p>");
+    sb.append("<table>");
+    row(sb, "From", placeName(sh.from));
+    row(sb, "To", placeName(sh.to));
+    row(sb, "Carrying", goodsList(sh.goods));
+    row(sb, "Worth", String.format("%,.0f bread", goodsValue(sh.goods)));
+    row(sb, "What for", what);
+    row(sb, "Set out", dateOf(set_out));
+    row(sb, "Arrives", dateOf(sh.arrives) + (arrived ? " (arrived)"
+      : sh.arrives - Sim.getTick() <= 1 ? " (next week)" : " (in " + (sh.arrives - Sim.getTick()) + " weeks)"));
+    row(sb, "Way", sh.path != null ? String.format("%d tiles by road (%.1f as the crow flies)", sh.path.size() - 1, sh.from.distance(sh.to))
+                                   : String.format("%.1f tiles", sh.from.distance(sh.to)));
+    sb.append("</table>");
+    sb.append("<p style='color:#666666'>").append(arrived ? "It has arrived: its load is in the settlement's stockpile. " : "")
+      .append("Click a tile to go back to tile details.</p>");
+    return sb.toString();
+  }
+
+  // Trade between states in the last year: within each, and between them
+  private void appendTradeSummary(StringBuilder sb)
+  {
+    Map<String, Double> by_pair = new TreeMap<String, Double>();
+    for (Trade.Sale sale : tm.getTrade().getHistory())
+    {
+      State a = tm.getState(sale.from), b = tm.getState(sale.to);
+      String an = a == null ? "Independent" : a.getName(), bn = b == null ? "Independent" : b.getName();
+      String key = a == b && a != null ? "Within " + an : an + " to " + bn;
+      by_pair.merge(key, sale.value(), Double::sum);
+    }
+    if (by_pair.isEmpty()) return;
+    sb.append("<h3>Trade by state (last 52 weeks)</h3><table>");
+    for (Map.Entry<String, Double> e : by_pair.entrySet()) row(sb, escape(e.getKey()), String.format("%,.0f bread worth", e.getValue()));
+    sb.append("</table>");
+  }
+
+  // A settlement's name from its seat (or the tile, if it's gone)
+  private String partnerName(Coordinate c)
+  {
+    Settlement g = tm.settlementOf(c);
+    return g == null ? c.toString() : escape(g.getName());
+  }
+
+  private static String goodsList(Map<Resource, Integer> goods)
+  {
+    StringBuilder sb = new StringBuilder();
+    for (Map.Entry<Resource, Integer> e : goods.entrySet())
+    {
+      if (sb.length() > 0) sb.append(", ");
+      sb.append(String.format("%,d %s", e.getValue(), resourceName(e.getKey()).toLowerCase()));
+    }
+    return sb.toString();
+  }
+
+  // SETTLEMENTS view: the whole settlement the clicked tile is part of
+  private void appendSettlement(StringBuilder sb, Tile tile)
+  {
+    Settlement g = tile.getSettlement();
+    if (g == null)
+    {
+      sb.append("<p>Not part of a settlement.</p>");
+      sb.append("<p>Settled tiles that touch side to side are one settlement: one stockpile, "
+        + "one market, one food plan.</p>");
+      return;
+    }
+    int adults = g.getPopulation() - g.getChildCount();
+    int fields = 0, field_cap = 0;
+    Map<Integer, Integer> levels = new TreeMap<Integer, Integer>();
+    for (Tile t : g.getTiles())
+    {
+      fields += (int)t.getFields();
+      field_cap += t.getFieldCapacity();
+      levels.merge(t.getInfrastructureLevel(), 1, Integer::sum);
+    }
+    StringBuilder lv = new StringBuilder();
+    for (Map.Entry<Integer, Integer> e : levels.entrySet())
+    {
+      if (lv.length() > 0) lv.append(", ");
+      lv.append(e.getValue()).append(" at ").append(e.getKey());
+    }
+    int need = g.getBreadNeededPerWeek();
+    int food = Food.total(tile);
+    sb.append("<table>");
+    row(sb, "Seat", g.getSeat().toString());
+    row(sb, "Founded", g.getFounded() <= 0 ? "Before records" : "Year " + (g.getFounded() / Sim.WEEKS_PER_YEAR)
+      + ", week " + (g.getFounded() % Sim.WEEKS_PER_YEAR + 1));
+    row(sb, "Population", String.format("%,d (%,d adults, %,d children)", g.getPopulation(), adults, g.getChildCount()));
+    row(sb, "Room for", String.format("%,d people", g.getPopulationCap()));
+    row(sb, "Infrastructure", lv.toString());
+    if (field_cap > 0) row(sb, "Fields", String.format("%,d of %,d cleared", fields, field_cap));
+    row(sb, "Food", need > 0 ? String.format("%,d (%.1f weeks)", food, (double)food / need) : String.format("%,d", food));
+    sb.append("</table>");
+
+    // Its tiles, most built-up first
+    java.util.List<Tile> tiles = new ArrayList<Tile>(g.getTiles());
+    tiles.sort((a, b) -> a.getInfrastructureLevel() != b.getInfrastructureLevel()
+      ? b.getInfrastructureLevel() - a.getInfrastructureLevel()
+      : b.getPopulation().getPopulation() - a.getPopulation().getPopulation());
+    sb.append("<h3>Tiles</h3><table><tr><th align=left>Tile</th><th align=left>Land</th><th align=right>Level</th>"
+      + "<th align=right>People</th><th align=left>Mostly</th></tr>");
+    for (Tile t : tiles)
+    {
+      Map<Occupation, Integer> jobs = new EnumMap<Occupation, Integer>(Occupation.class);
+      for (Map.Entry<Creature, Integer> e : t.getPopulation().getCreatureList().entrySet())
+      {
+        jobs.merge(e.getKey().getOccupation(), e.getValue(), Integer::sum);
+      }
+      java.util.List<Map.Entry<Occupation, Integer>> top = new ArrayList<Map.Entry<Occupation, Integer>>(jobs.entrySet());
+      top.sort((a, b) -> b.getValue() - a.getValue());
+      StringBuilder mostly = new StringBuilder();
+      for (int i = 0; i < Math.min(2, top.size()); i++)
+      {
+        if (i > 0) mostly.append(", ");
+        mostly.append(titleCase(top.get(i).getKey().name())).append("s");
+      }
+      Coordinate c = t.getCoordinate();
+      String name = (c == selected ? "<b>" : "") + "(" + c.x + ", " + c.y + ")" + (c == g.getSeat() ? " seat" : "")
+        + (c == selected ? "</b>" : "");
+      sb.append(String.format("<tr><td>%s</td><td>%s</td><td align=right>%d</td><td align=right>%,d / %,d</td><td>%s</td></tr>",
+        name, titleCase(t.getTileType().name()), t.getInfrastructureLevel(), t.getPopulation().getPopulation(),
+        Infrastructure.popCap(t.getInfrastructureLevel()), mostly));
+    }
+    sb.append("</table>");
+
+    // Everyone's jobs
+    sb.append("<h3>Jobs</h3><table>");
+    for (Occupation o : Occupation.values())
+    {
+      int n = g.countOf(o);
+      if (n > 0) row(sb, titleCase(o.name()), String.format("%,d", n));
+    }
+    sb.append("</table>");
+
+    sb.append("<h3>Stockpile (shared)</h3>");
+    appendResources(sb, tile);
+    appendMarket(sb, tile);
+    appendTrade(sb, tile);
   }
 
   // SITE view: how good this tile would be for a new settlement
@@ -911,14 +2012,16 @@ public class Panel extends JPanel implements ActionListener
   }
 
   // Projects, training and production orders at the selected tile
-  private void appendProjects(StringBuilder sb, Tile tile)
+  private void appendProjects(StringBuilder sb, Coordinate home)
   {
     for (Project p : tm.getProjects())
     {
-      if (p.getHome() != selected) continue;
+      if (p.getHome() != home) continue;
       boolean building = p.getKind() == Project.Kind.INFRASTRUCTURE;
       // Finished construction isn't worth repeating; only the latest shows
-      if (building && !p.isActive() && p != latestConstruction(selected)) continue;
+      if (building && !p.isActive() && p != latestConstruction(home)) continue;
+      // In the Settlements view, only what's going on now
+      if (map == MapType.SETTLEMENT && !p.isActive()) continue;
       sb.append("<h3>").append(p.getName()).append(building ? ": build up to infrastructure " + p.target_level
                                                               : ": expedition").append("</h3>");
       String status = titleCase(p.getStatus().name());
@@ -943,6 +2046,7 @@ public class Panel extends JPanel implements ActionListener
         sb.append("</table>");
       }
     }
+    Tile tile = tm.getTile(home);
     if (!tile.getTraining().isEmpty())
     {
       sb.append("<h3>Training</h3><table>");
@@ -1065,6 +2169,17 @@ public class Panel extends JPanel implements ActionListener
   // STATE view: who governs the tile and the policy in effect
   private void appendState(StringBuilder sb, Tile tile)
   {
+    State realm = tm.getState(selected);
+    if (realm != null && !realm.getMembers().isEmpty())
+    {
+      appendRealm(sb, realm, tile.getSettlement());
+      return;
+    }
+    if (realm == null && tile.getSettlement() != null)
+    {
+      sb.append("<p>").append(escape(tile.getSettlement().getName()))
+        .append(" is independent: no state rules it.</p>");
+    }
     State owner = tm.getState(selected);
     Policy policy = owner == null ? tile.getPolicy() : owner.getPolicy();
     sb.append("<table>");
@@ -1260,6 +2375,9 @@ public class Panel extends JPanel implements ActionListener
       case STATE: return "State";
       case POPULATION: return "Population Density";
       case SITE: return "Settlement Score";
+      case SETTLEMENT: return "Settlements";
+      case TRADE: return "Trade";
+      case ROADS: return "Roads";
       default: return "Default";
     }
   }
@@ -1430,6 +2548,16 @@ public class Panel extends JPanel implements ActionListener
       int scale = tileSize();
       int x = event.getX() / scale;
       int y = event.getY() / scale;
+      // Trade view: a cart or route under the click comes before the tile
+      if (map == MapType.TRADE && pickTrade(event.getX(), event.getY()))
+      {
+        guiLog(picked_cart != null ? "Clicked a cart from " + picked_cart.from + " to " + picked_cart.to
+                                   : "Clicked the trade route from " + picked_route[0] + " to " + picked_route[1]);
+        printMap();
+        return;
+      }
+      picked_cart = null;
+      picked_route = null;
       if (tm.getTile(x, y) != null)
       {
         guiLog("Clicked tile (" + x + "," + y + ") in the " + viewName() + " view");

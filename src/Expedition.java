@@ -522,9 +522,11 @@ public class Expedition implements java.io.Serializable
     cargo.clear();
     // The new village builds itself up (see Infrastructure)
     tile.setAutoUpgrade(true);
-    tm.addSettlement(position);
+    // Founded first, so the new settlement knows where it came from (and
+    //  joins that settlement's State, see TileManager.assignStates)
     founded = position;
     founded_tick = Sim.getTick();
+    tm.addSettlement(position);
     status = Status.SETTLED;
     starving = false;
     tm.logEvent(String.format("Expedition #%d founded a settlement at %s (%s, site score %.2f) after %d weeks. "

@@ -184,14 +184,14 @@ public class Market implements java.io.Serializable
   }
 
   // What the village owns of 'r' at 't': whatever no group does
-  public double commons(Tile t, Resource r)
+  public double commons(MarketPlace t, Resource r)
   {
     return Math.max(0.0, t.getResourceQuantity(r) - totalHeld(r));
   }
 
   // What the village could sell of 'r' (it keeps its upkeep reserve, and
   //  its food for anyone who goes hungry)
-  public double villageSpare(Tile t, Resource r)
+  public double villageSpare(MarketPlace t, Resource r)
   {
     if (!Trade.tradable(r) || Food.isFood(r)) return 0.0;
     return Math.max(0.0, commons(t, r) - t.keepForUpkeep(r));
@@ -202,7 +202,7 @@ public class Market implements java.io.Serializable
   //  didn't have it all: the groups lose the rest in proportion. Goods
   //  (not food) taken that way are paid for from the village purse, as far
   //  as it goes.
-  public void reconcile(Tile t)
+  public void reconcile(MarketPlace t)
   {
     for (Resource r : Resource.values())
     {
@@ -264,6 +264,28 @@ public class Market implements java.io.Serializable
   public double getRelief(Occupation o) { return relief.getOrDefault(o, 0.0); }
   public double getVillageIncome() { return village_income; }
 
+  // Share of what food sells for that its materials may cost at most: the
+  //  rest is the makers' (a miller keeps about a tenth of the bread)
+  public static final double FOOD_INPUT_SHARE = 0.9;
+
+  // Most 'r' can cost if it goes into a food recipe: FOOD_INPUT_SHARE of
+  //  what its share of the food sells for (no cap otherwise)
+  public double foodInputCap(Resource r)
+  {
+    double cap = Double.MAX_VALUE;
+    for (Recipe recipe : Recipe.ALL)
+    {
+      if (!Food.isFood(recipe.product) || !recipe.inputs.containsKey(r)) continue;
+      double worth = price(recipe.product);
+      for (Map.Entry<Resource, Double> in : recipe.inputs.entrySet())
+      {
+        if (in.getKey() != r) worth -= in.getValue() * price(in.getKey());
+      }
+      cap = Math.min(cap, FOOD_INPUT_SHARE * worth / recipe.inputs.get(r));
+    }
+    return cap;
+  }
+
   // What one 'recipe' product is worth here over what goes into it
   public double margin(Recipe recipe)
   {
@@ -276,7 +298,7 @@ public class Market implements java.io.Serializable
   //  their recipes earns most in a week at today's prices, leaving out
   //  products the village already has plenty of (Tile.DEFAULT_STOCK; food
   //  excepted). Null if none of them pays.
-  public Recipe bestRecipe(Tile t, Occupation o)
+  public Recipe bestRecipe(MarketPlace t, Occupation o)
   {
     Recipe best = null;
     double best_week = 0.0;
@@ -289,7 +311,7 @@ public class Market implements java.io.Serializable
       if (!here) continue;
       // Food is always made: it feeds people, and BREAD is the money
       double week = Food.isFood(recipe.product) ? Double.MAX_VALUE / 2
-                  : margin(recipe) * recipe.ratePerTick(t.getInfrastructureLevel());
+                  : margin(recipe) * recipe.ratePerTick(0);
       if (week > best_week)
       {
         best = recipe;
@@ -326,7 +348,7 @@ public class Market implements java.io.Serializable
 
   // First market at this Tile: the food in store is shared out among the
   //  groups so they can buy and sell
-  private void seed(Tile t, Map<Occupation, Double> members)
+  private void seed(MarketPlace t, Map<Occupation, Double> members)
   {
     seeded = true;
     double people = 0.0;
@@ -354,12 +376,13 @@ public class Market implements java.io.Serializable
   }
 
   // A week of trading at 't'. 'workers' is how many of each job are at
-  //  work this week (laborers helping count, see Tile.harvest_resources).
-  public void trade(Tile t, Map<Occupation, Double> workers)
+  //  work this week, counted as workers at infrastructure 0 (a worker on
+  //  a tile at level I counts productionFactor(I) times; laborers helping
+  //  count too, see Tile.atWork).
+  public void trade(MarketPlace t, Map<Occupation, Double> workers)
   {
     reconcile(t);
-    Population pop = t.getPopulation();
-    Map<Occupation, Double> members = members(pop);
+    Map<Occupation, Double> members = t.members();
     if (members.isEmpty()) return;
     if (!seeded) seed(t, members);
     offered.clear();
@@ -420,7 +443,7 @@ public class Market implements java.io.Serializable
         Recipe u = usual.get(o);
         if (u != null && u.inputs.containsKey(r))
         {
-          keep += workers.get(o) * u.ratePerTick(t.getInfrastructureLevel()) * u.inputs.get(r);
+          keep += workers.get(o) * u.ratePerTick(0) * u.inputs.get(r);
         }
         double offer = Math.max(0.0, have - keep) * selling;
         if (offer > 0.0)
@@ -457,10 +480,10 @@ public class Market implements java.io.Serializable
           if (in.getKey() != r) worth -= in.getValue() * price(in.getKey());
         }
         if (p > worth / recipe.inputs.get(r)) continue;
-        double use = workers.get(u.getKey()) * recipe.ratePerTick(t.getInfrastructureLevel()) * recipe.inputs.get(r);
+        double use = workers.get(u.getKey()) * recipe.ratePerTick(0) * recipe.inputs.get(r);
         boolean keeps = Food.SPOILAGE_PER_WEEK.getOrDefault(r, 0.0) < PERISHABLE_PER_WEEK;
         double want = use * (keeps ? price_factor : Math.min(1.0, price_factor)) - held(u.getKey(), r);
-        double room = creditRoom(u.getKey(), recipe, workers.get(u.getKey()), t.getInfrastructureLevel());
+        double room = creditRoom(u.getKey(), recipe, workers.get(u.getKey()), 0);
         if (want > 0.0) bids.add(new Bid(u.getKey(), want, false, room));
       }
       // Households, if they have the BREAD to spare
@@ -542,6 +565,9 @@ public class Market implements java.io.Serializable
       {
         double excess = (demand - supply) / (demand + supply);
         double next = p * Math.exp(PRICE_SPEED * excess);
+        // Never so dear that making food from it stops paying (millers must
+        //  always buy WHEAT: a week without milling can starve a village)
+        next = Math.min(next, foodInputCap(r));
         price.put(r, Math.max(ref * MIN_PRICE_FACTOR, Math.min(ref * MAX_PRICE_FACTOR, next)));
       }
     }
@@ -574,7 +600,7 @@ public class Market implements java.io.Serializable
 
   // The village pays group 'o' for work it ordered (production orders):
   //  the value the work added, as far as the purse goes
-  public void payForWork(Tile t, Occupation o, double value)
+  public void payForWork(MarketPlace t, Occupation o, double value)
   {
     double pay = Math.min(value, commons(t, Resource.BREAD));
     if (pay <= 0.0) return;
@@ -589,10 +615,10 @@ public class Market implements java.io.Serializable
   // Feed 't''s people 'needed' food this week: each group from its own
   //  stores (MEAT first), then the hungry from the village's, then from
   //  the other groups'. Returns how much was eaten.
-  public int feed(Tile t, int needed)
+  public int feed(MarketPlace t, int needed)
   {
     reconcile(t);
-    Map<Occupation, Double> members = members(t.getPopulation());
+    Map<Occupation, Double> members = t.members();
     double people = 0.0;
     for (double n : members.values()) people += n;
     int eaten = 0;
@@ -681,11 +707,11 @@ public class Market implements java.io.Serializable
   }
 
   // End of the week: update the running averages per worker
-  public void endWeek(Population pop)
+  public void endWeek(MarketPlace place)
   {
     for (Occupation o : Occupation.values())
     {
-      int n = pop.queryNumOfOccupation(o);
+      int n = place.countOf(o);
       if (n <= 0)
       {
         income.remove(o);
@@ -700,5 +726,35 @@ public class Market implements java.io.Serializable
     earned.clear();
     helped.clear();
     village_earned = 0.0;
+  }
+
+  // Another settlement's market joins this one (they grew together): its
+  //  groups' holdings and debts are added to this one's; prices stay
+  public void absorb(Market other)
+  {
+    if (other == null || other == this) return;
+    for (Map.Entry<Occupation, EnumMap<Resource, Double>> g : other.held.entrySet())
+    {
+      EnumMap<Resource, Double> mine = held.computeIfAbsent(g.getKey(), k -> new EnumMap<Resource, Double>(Resource.class));
+      for (Map.Entry<Resource, Double> e : g.getValue().entrySet()) mine.merge(e.getKey(), e.getValue(), Double::sum);
+    }
+    seeded = seeded || other.seeded;
+  }
+
+  // A part of this settlement breaks away with 'share' of its people: it
+  //  takes that share of every group's holdings (and debts) to 'other'
+  public void splitInto(Market other, double share)
+  {
+    for (Map.Entry<Occupation, EnumMap<Resource, Double>> g : held.entrySet())
+    {
+      EnumMap<Resource, Double> theirs = other.held.computeIfAbsent(g.getKey(), k -> new EnumMap<Resource, Double>(Resource.class));
+      for (Map.Entry<Resource, Double> e : g.getValue().entrySet())
+      {
+        theirs.merge(e.getKey(), e.getValue() * share, Double::sum);
+        e.setValue(e.getValue() * (1.0 - share));
+      }
+    }
+    other.price.putAll(price);
+    other.seeded = true;
   }
 }

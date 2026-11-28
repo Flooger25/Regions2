@@ -16,7 +16,7 @@ if "%1" == "" (
     java -classpath bin Panel "%~2"
 ) else if "%1" == "test" (
     if "%2" == "" (
-        java -classpath "bin;%JUNIT_CP%" org.junit.runner.JUnitCore CreatureTest DemographicsTest FoodTest TileTest ProductionTest TileManagerTest ExpeditionTest ProjectTest PopTest EconTest StateTest InfrastructureTest TradeTest SaveGameTest MarketTest
+        java -classpath "bin;%JUNIT_CP%" org.junit.runner.JUnitCore CreatureTest DemographicsTest FoodTest TileTest ProductionTest TileManagerTest ExpeditionTest ProjectTest PopTest EconTest StateTest InfrastructureTest TradeTest SaveGameTest MarketTest SettlementTest RealmTest
     ) else (
         java -classpath "bin;%JUNIT_CP%" org.junit.runner.JUnitCore %2
     )

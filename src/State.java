@@ -32,6 +32,12 @@ public class State implements java.io.Serializable
   private State parent;
   private Policy policy;
 
+  // The settlements it rules (rebuilt each week by TileManager.assignStates),
+  //  the one it's ruled from, and when it was founded
+  private ArrayList<Settlement> members = new ArrayList<Settlement>();
+  private Settlement capital;
+  private long founded = 0;
+
   public State(long uid, TileManager manager, StateType type)
   {
     this.manager = manager;
@@ -53,8 +59,9 @@ public class State implements java.io.Serializable
   private void initialization()
   {
     this.parent = null;
-    Random rand = Sim.rng;
-    this.color = new Color(rand.nextInt(256), rand.nextInt(256), rand.nextInt(256));
+    // A colour of its own, the same every run (no random numbers drawn, so
+    //  making a state doesn't change how a run unfolds)
+    this.color = Color.getHSBColor((float)((uid * 0.381966011250105 + 0.08) % 1.0), 0.65f, 0.85f);
     this.orders = new LinkedList<Order>();
     this.sub_states = new LinkedList<State>();
     this.diplomacy = new Hashtable<State, Relationship>();
@@ -254,6 +261,33 @@ public class State implements java.io.Serializable
   public String getName()
   {
     return name;
+  }
+
+  // Settlements it rules
+  public ArrayList<Settlement> getMembers()
+  {
+    if (members == null) members = new ArrayList<Settlement>();
+    return members;
+  }
+
+  public Settlement getCapital() { return capital; }
+  public void setCapital(Settlement s) { capital = s; }
+  public long getFounded() { return founded; }
+  public void setFounded(long tick) { founded = tick; }
+  public long getId() { return uid; }
+
+  public int getPopulation()
+  {
+    int n = 0;
+    for (Settlement g : getMembers()) n += g.getPopulation();
+    return n;
+  }
+
+  public int getTileCount()
+  {
+    int n = 0;
+    for (Settlement g : getMembers()) n += g.getTiles().size();
+    return n;
   }
 
   public StateType getType()

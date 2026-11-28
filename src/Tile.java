@@ -26,7 +26,7 @@ enum Direction
   NW, NE, SW, SE,
 }
 
-public class Tile implements java.io.Serializable
+public class Tile implements java.io.Serializable, MarketPlace
 {
   private static final long serialVersionUID = 1L;
 
@@ -293,13 +293,47 @@ public class Tile implements java.io.Serializable
   private Policy tile_policy;
 
   // Who owns what here, and prices (see Market). Made when first needed, so
-  //  worlds saved before there were markets get one too.
+  //  worlds saved before there were markets get one too. A tile in a
+  //  Settlement uses the settlement's market instead.
   private Market market;
+  // The settlement this tile is part of (see TileManager.regroup), or null
+  private Settlement settlement;
 
   public Market getMarket()
   {
+    if (settlement != null) return settlement.getMarket();
     if (market == null) market = new Market();
     return market;
+  }
+
+  // This tile's own market (not its settlement's); null if it has none
+  public Market getOwnMarket() { return market; }
+  public void setOwnMarket(Market m) { market = m; }
+
+  public Settlement getSettlement() { return settlement; }
+
+  // Join settlement 's' (null to leave), using 'store' as this tile's
+  //  stockpile from now on (the settlement's, or a fresh one on leaving)
+  public void setSettlement(Settlement s, Map<Resource, Integer> store)
+  {
+    settlement = s;
+    resources = store;
+  }
+
+  // Where this tile's market runs: its settlement, or the tile itself
+  public MarketPlace marketPlace()
+  {
+    return settlement != null ? settlement : this;
+  }
+
+  public Map<Occupation, Double> members()
+  {
+    return Market.members(pop);
+  }
+
+  public int countOf(Occupation o)
+  {
+    return pop.queryNumOfOccupation(o);
   }
 
   // 'q' of 'r' made by workers of 'o': theirs to sell
@@ -308,7 +342,19 @@ public class Tile implements java.io.Serializable
     if (q <= 0) return;
     addResource(r, q);
     getMarket().credit(o, r, q);
+    if (r == Resource.WHEAT || Food.isFood(r)) food_grown += q;
   }
+
+  // Food this tile's land gives (WHEAT grown, MEAT caught) and its people
+  //  eat, each week on average lately: in a settlement, the tiles that grow
+  //  more than they eat feed the others (shown on the Trade map)
+  private int food_grown = 0;
+  private double avg_food_grown = 0.0;
+  private double avg_food_eaten = 0.0;
+  public static final double FOOD_AVERAGE_WEIGHT = 0.1;
+
+  public double getFoodGrown() { return avg_food_grown; }
+  public double getFoodEaten() { return avg_food_eaten; }
 
   public Tile(TileType type, Coordinate c)
   {
@@ -674,13 +720,17 @@ public class Tile implements java.io.Serializable
   // 2 * (1 + ( (0.6 * - 0.9) + (0.3 * 4.17) + (0.1 * (6 / 10)) ))
   public Double getTravelTime()
   {
-    Double base_rate = 2.0;
-    Double env_rate = 0.0;
-    if (env_travel_weight.get(type) != null)
-    {
-      env_rate = env_travel_weight.get(type);
-    }
-    return 60 / (base_rate * (1 + (0.6 - env_rate) + (0.3 * Math.log10(pop_traveled)) + (0.1 * ((float)infrastructure / max_infrastructure)) ));
+    return travelTime(type, pop_traveled, infrastructure);
+  }
+
+  // Minutes to cross a tile of 'type' with 'road_use' and 'infrastructure'
+  //  (see getTravelTime)
+  public static double travelTime(TileType type, double road_use, int infrastructure)
+  {
+    double base_rate = 2.0;
+    double env_rate = env_travel_weight.getOrDefault(type, 0.0);
+    return 60 / (base_rate * (1 + (0.6 - env_rate) + (0.3 * Math.log10(Math.max(1.0, road_use)))
+                              + (0.1 * ((float)infrastructure / max_infrastructure))));
   }
 
   // Set the infrastructure level directly (starting villages, finished
@@ -820,7 +870,7 @@ public class Tile implements java.io.Serializable
   // Farmers without a field clear land; until there are enough fields
   //  (getFieldsWanted), idle laborers, scouts and guards help. One worker
   //  per TOOLS in the village.
-  private void clearFields()
+  void clearFields()
   {
     int cap = getFieldCapacity();
     if (cap == 0 || fields >= cap) return;
@@ -1157,17 +1207,27 @@ public class Tile implements java.io.Serializable
   //  together so assigned laborers are only counted once per Occupation.
   public void harvest_resources(Map<Occupation, Integer> labor)
   {
-    // Policy for primary resources for harvesting
-    Map<Occupation, Map<Resource, Double>> harvester = o_manager.getHarvestPolicy();
-    // Policy for non-primary resources, including products
-    Map<Occupation, Map<Resource, Boolean>> process = o_manager.process_policy;
+    harvestPhase(labor);
+    // [1.5] Market: harvesters sell, makers buy their materials, households
+    //  buy what they use (see Market). A tile in a Settlement trades in the
+    //  settlement's market, which TileManager runs once for all its tiles.
+    if (pop.getPopulation() > 0 && settlement == null)
+    {
+      getMarket().trade(this, atWork(labor));
+    }
+    craftPhase(labor);
+  }
 
-    // Count the workers of each Occupation. Trainees don't work.
+  // Workers of each Occupation at work this week: trainees don't work, nor
+  //  do crews set aside for construction or upkeep. Creatures of the same
+  //  Occupation (but different races) are pooled together so assigned
+  //  laborers are only counted once per Occupation.
+  private Map<Occupation, Integer> workingNow()
+  {
     Map<Occupation, Integer> workers = new EnumMap<Occupation, Integer>(Occupation.class);
     for (Map.Entry<Creature, Integer> entry : pop.getCreatureList().entrySet())
     {
-      Occupation o = entry.getKey().getOccupation();
-      workers.merge(o, entry.getValue(), Integer::sum);
+      workers.merge(entry.getKey().getOccupation(), entry.getValue(), Integer::sum);
     }
     for (Training.Batch b : training)
     {
@@ -1176,14 +1236,19 @@ public class Tile implements java.io.Serializable
         workers.put(b.current, Math.max(0, workers.get(b.current) - b.count));
       }
     }
-    // Nor do crews set aside for construction or upkeep
     for (Map.Entry<Occupation, Integer> w : workers.entrySet())
     {
       w.setValue(Math.max(0, w.getValue() - getReserved(w.getKey())));
     }
+    return workers;
+  }
 
-    // [1] Harvest primary resources
-    for (Map.Entry<Occupation, Integer> entry : workers.entrySet())
+  // [1] Harvest primary resources (all harvesting happens before any
+  //  processing, so the result doesn't depend on the order of creatures)
+  public void harvestPhase(Map<Occupation, Integer> labor)
+  {
+    Map<Occupation, Map<Resource, Double>> harvester = o_manager.getHarvestPolicy();
+    for (Map.Entry<Occupation, Integer> entry : workingNow().entrySet())
     {
       Occupation o = entry.getKey();
       if (harvester.get(o) != null && o_manager.base_harvest_rates.get(o) != null)
@@ -1193,25 +1258,36 @@ public class Tile implements java.io.Serializable
         harvestFor(o, entry.getValue(), getLaborers(labor, o));
       }
     }
+  }
 
-    // [1.5] Market: harvesters sell, makers buy their materials, households
-    //  buy what they use (see Market)
-    if (pop.getPopulation() > 0)
+  // Workers at work this week, for the market: laborers helping millers
+  //  count, and each counts productionFactor(infrastructure) times, so
+  //  workers from tiles at different levels can be added up
+  public Map<Occupation, Double> atWork(Map<Occupation, Integer> labor)
+  {
+    double factor = OccupationManager.productionFactor(infrastructure);
+    Map<Occupation, Double> at_work = new EnumMap<Occupation, Double>(Occupation.class);
+    for (Map.Entry<Occupation, Integer> entry : workingNow().entrySet())
     {
-      Map<Occupation, Double> at_work = new EnumMap<Occupation, Double>(Occupation.class);
-      for (Map.Entry<Occupation, Integer> entry : workers.entrySet())
-      {
-        Occupation o = entry.getKey();
-        double n = entry.getValue();
-        if (o == Occupation.MILLER) n += getLaborers(labor, o) * o_manager.LABORER_RATE;
-        if (n > 0.0) at_work.put(o, n);
-      }
-      getMarket().trade(this, at_work);
+      Occupation o = entry.getKey();
+      double n = entry.getValue();
+      if (o == Occupation.MILLER) n += getLaborers(labor, o) * o_manager.LABORER_RATE;
+      if (n > 0.0) at_work.put(o, n * factor);
     }
+    return at_work;
+  }
 
-    // [2] Handle secondary resources and products based on what resources
-    //  are currently available
-    for (Map.Entry<Occupation, Integer> entry : workers.entrySet())
+  // This week's laborer assignment (see beginWeek)
+  public Map<Occupation, Integer> getWeekLabor()
+  {
+    return week_labor;
+  }
+
+  // [2] Secondary resources and products, from what's there now
+  public void craftPhase(Map<Occupation, Integer> labor)
+  {
+    Map<Occupation, Map<Resource, Boolean>> process = o_manager.process_policy;
+    for (Map.Entry<Occupation, Integer> entry : workingNow().entrySet())
     {
       Occupation o = entry.getKey();
       if (process.get(o) != null)
@@ -1253,6 +1329,7 @@ public class Tile implements java.io.Serializable
       if (quantity != null)
       {
         int q = Sim.roundStochastic(quantity * num_workers);
+        if (r == Resource.WHEAT) food_grown += q;
         addResource(r, q);
         getMarket().credit(o, r, q * own_share);
         getMarket().credit(Occupation.LABORER, r, q * (1.0 - own_share));
@@ -1286,14 +1363,14 @@ public class Tile implements java.io.Serializable
       //  makers the value they added
       if (result[0] > 0)
       {
-        getMarket().payForWork(this, o, valueAdded(recipe) * result[0]);
+        getMarket().payForWork(marketPlace(), o, valueAdded(recipe) * result[0]);
       }
     }
     // Nothing ordered: their usual product, from their own materials (or
     //  bought from the village's spare), but only while it's wanted (see
     //  DEFAULT_STOCK). What they make is theirs to sell; laborers helping
     //  get their share.
-    Recipe usual = getMarket().bestRecipe(this, o);
+    Recipe usual = getMarket().bestRecipe(marketPlace(), o);
     if (usual != null && time > 0.0)
     {
       int wanted = Integer.MAX_VALUE;
@@ -1332,7 +1409,7 @@ public class Tile implements java.io.Serializable
     {
       Resource r = in.getKey();
       double mine = Math.min(m.held(o, r), getResourceQuantity(r));
-      double spare = m.villageSpare(this, r);
+      double spare = m.villageSpare(marketPlace(), r);
       if (recipe.product != Resource.BREAD)
       {
         double money = m.spendable(o) + m.creditRoom(o, recipe, workers, infrastructure);
@@ -1725,6 +1802,55 @@ public class Tile implements java.io.Serializable
   //  One of each crafter is kept so projects still have a maker. Trade jobs,
   //  MILLERs and FARMERs (see rebalanceIdleWorkers) are left alone.
   //  Returns how many were moved.
+  // Jobs that grow and make nothing: when food runs short, some of them
+  //  pitch in (see releaseServiceWorkers)
+  public static final Occupation[] SERVICE_JOBS = {
+    Occupation.CLERIC, Occupation.PRIEST, Occupation.MERCHANT, Occupation.LAW_ENFORCEMENT,
+    Occupation.ADVENTURER, Occupation.NOBLE, Occupation.POLITICIAN };
+  // Bread a week one freed worker is counted on for, once retrained
+  public static final double FOOD_PER_FREED_WORKER = 15.0;
+
+  // Food is short by 'shortfall' a week: enough service workers (priests,
+  //  merchants, law enforcement...) to make it up become LABORERs, who can
+  //  then be retrained to farm or mill. One of each job stays. Seen in a
+  //  run: a village of 190 adults with 39 merchants and 52 law enforcement
+  //  ran its bread down for a year and starved, since none of them could be
+  //  retrained for food. Returns how many were moved.
+  private int releaseServiceWorkers(double shortfall)
+  {
+    int want = (int)Math.ceil(shortfall / FOOD_PER_FREED_WORKER);
+    if (want <= 0) return 0;
+    int spare = 0;
+    for (Occupation o : SERVICE_JOBS)
+    {
+      if (trade_jobs.contains(o)) continue;
+      spare += Math.max(0, Math.min(getAvailable(o), pop.queryNumOfOccupation(o) - 1));
+    }
+    if (spare <= 0) return 0;
+    int moved = 0;
+    ArrayList<String> moves = new ArrayList<String>();
+    for (Occupation o : SERVICE_JOBS)
+    {
+      if (trade_jobs.contains(o) || moved >= want) continue;
+      int can = Math.max(0, Math.min(getAvailable(o), pop.queryNumOfOccupation(o) - 1));
+      int n = Math.min(can, (int)Math.ceil((double)want * can / spare));
+      n = Math.min(n, want - moved);
+      int k = n > 0 ? pop.modifyOccupation(o, Occupation.LABORER, n) : 0;
+      if (k > 0)
+      {
+        moves.add(k + " " + o);
+        moved += k;
+      }
+    }
+    if (!moves.isEmpty())
+    {
+      System.out.println("INFO - " + coord + " food running short: service workers pitch in as LABORERs: "
+        + String.join(", ", moves));
+      events.add("food running short: " + String.join(", ", moves) + " became LABORERs to help with food");
+    }
+    return moved;
+  }
+
   private int releaseIdleWorkers(String when)
   {
     ArrayList<String> moves = new ArrayList<String>();
@@ -1892,6 +2018,53 @@ public class Tile implements java.io.Serializable
       System.out.println("ERROR - No policy provided!");
       return;
     }
+    beginWeek(policy);
+    // [3] Harvest, trade, craft; clear fields for farmers who lack one
+    harvest_resources(week_labor);
+    clearFields();
+    // [4] Eat: one a day each, MEAT first (it spoils fastest), then BREAD.
+    //  Anyone who gets no food all week starves to death (see
+    //  Population.starve).
+    int bread_needed = pop.getBreadNeededPerWeek();
+    int consumed_food = pop.getPopulation() > 0 ? getMarket().feed(marketPlace(), bread_needed)
+                                                : Food.eat(this, bread_needed);
+    finishWeek(policy, consumed_food);
+  }
+
+  // Set by TileManager for a tile in a Settlement before beginWeek: this
+  //  tile's share of the settlement's food shortfall (0 when the
+  //  settlement as a whole makes enough), and whether the settlement can't
+  //  even cover this week
+  private transient double group_shortfall = 0.0;
+  private transient boolean group_urgent = false;
+  // Laborers put on farming and milling this week
+  private transient Map<Occupation, Integer> week_labor;
+
+  public void setGroupFood(double shortfall, boolean urgent)
+  {
+    group_shortfall = shortfall;
+    group_urgent = urgent;
+  }
+
+  // What this tile's farms and mills make this week (not counting what's
+  //  stored), what it aims to make, and what its people eat: { production,
+  //  target, needed }. Changes nothing.
+  public double[] foodOutlook()
+  {
+    Map<Occupation, Integer> labor = new Hashtable<Occupation, Integer>();
+    labor.put(Occupation.FARMER, 0);
+    labor.put(Occupation.MILLER, 0);
+    double expected = calculateFoodGeneration(labor);
+    int needed = pop.getBreadNeededPerWeek();
+    double production = expected - Food.total(this);
+    double target = (needed + food_exports_per_week) * (1.0 + FOOD_SURPLUS);
+    return new double[] { production, target, needed };
+  }
+
+  // The start of the week, before anything is harvested: assign laborers,
+  //  and retrain workers if food is going to run short
+  public void beginWeek(Policy policy)
+  {
     // Degrade the roads. 'road_decay_per_year' of the wear remains after a year.
     pop_traveled *= Sim.decayPerTick(road_decay_per_year);
     if (pop_traveled < 1)
@@ -1899,19 +2072,17 @@ public class Tile implements java.io.Serializable
       pop_traveled = 1;
     }
     // [1] Assign laborers, and work out how much food we expect to have
-    Map<Occupation, Integer> labor_assignment = new Hashtable<Occupation, Integer>()
-    {{
-      put(Occupation.FARMER, 0);
-      put(Occupation.MILLER, 0);
-    }};
+    week_labor = new Hashtable<Occupation, Integer>();
+    week_labor.put(Occupation.FARMER, 0);
+    week_labor.put(Occupation.MILLER, 0);
     int bread_needed = pop.getBreadNeededPerWeek();
     int food_in_stock = Food.total(this);
-    double expected_bread = calculateFoodGeneration(labor_assignment);
+    double expected_bread = calculateFoodGeneration(week_labor);
     // What this week's work makes, not counting what's already stored (this
     //  week's hunt counts as work)
     double production = expected_bread - food_in_stock + getResourceQuantity(Resource.MEAT);
     laborers_on_food = 0;
-    for (int n : labor_assignment.values()) laborers_on_food += n;
+    for (int n : week_labor.values()) laborers_on_food += n;
 
     // [2] Expecting to run short? Retrain workers into FARMERs or MILLERs now,
     //  before the harvest, so they work this week and nobody has to starve
@@ -1929,15 +2100,33 @@ public class Tile implements java.io.Serializable
                           + EXPORT_AVERAGE_WEIGHT * food_sold_this_week;
     food_sold_this_week = 0;
     double food_target = (bread_needed + food_exports_per_week) * (1.0 + FOOD_SURPLUS);
+    // A tile in a Settlement goes by the settlement's food: its farm tiles
+    //  feed its town, so a tile only retrains when the whole is short
+    double shortfall;
+    boolean urgent;
+    boolean running_short;
+    if (settlement == null)
+    {
+      urgent = expected_bread < bread_needed;
+      running_short = expected_bread < bread_needed + bread_needed * FOOD_SURPLUS;
+      shortfall = (production < food_target || urgent)
+                ? Math.max(food_target - production, bread_needed - expected_bread) : 0.0;
+    }
+    else
+    {
+      urgent = group_urgent;
+      shortfall = group_shortfall;
+      running_short = shortfall > 0.0;
+    }
     // About to go hungry: anyone whose job does nothing here pitches in
-    if (may_retrain && expected_bread < bread_needed + bread_needed * FOOD_SURPLUS)
+    if (may_retrain && running_short)
     {
       releaseIdleWorkers("food running short");
+      if (shortfall > 0.0) releaseServiceWorkers(shortfall);
     }
-    if (may_retrain && (production < food_target || expected_bread < bread_needed))
+    if (may_retrain && shortfall > 0.0)
     {
-      retrainForFood(policy, Math.max(food_target - production, bread_needed - expected_bread),
-                     expected_bread < bread_needed);
+      retrainForFood(policy, shortfall, urgent);
     }
 
     // [2.1] Hunters who barely catch anything any more go back to farming
@@ -1951,16 +2140,16 @@ public class Tile implements java.io.Serializable
         rebalanceIdleWorkers();
       }
     }
+  }
 
-    // [3] Harvest resources, and clear fields for farmers who lack one
-    harvest_resources(labor_assignment);
-    clearFields();
-
-    // [4] Consume the food: one a day each, MEAT first (it spoils fastest),
-    //  then BREAD. Anyone who gets no food all week starves to death (see
-    //  Population.starve).
-    int consumed_food = pop.getPopulation() > 0 ? getMarket().feed(this, bread_needed) : Food.eat(this, bread_needed);
+  // The end of the week, once 'consumed_food' has been eaten here
+  public void finishWeek(Policy policy, int consumed_food)
+  {
+    int bread_needed = pop.getBreadNeededPerWeek();
     starved_last_tick = pop.starve(consumed_food);
+    avg_food_grown = (1.0 - FOOD_AVERAGE_WEIGHT) * avg_food_grown + FOOD_AVERAGE_WEIGHT * food_grown;
+    avg_food_eaten = (1.0 - FOOD_AVERAGE_WEIGHT) * avg_food_eaten + FOOD_AVERAGE_WEIGHT * consumed_food;
+    food_grown = 0;
 
     // Trainees spent this week training (they didn't work, but ate). Steps
     //  that are done convert now, so new workers start next week.
@@ -1993,22 +2182,34 @@ public class Tile implements java.io.Serializable
     //  (payUpkeep, and construction Projects), since both reach out to the
     //  land around the Tile.
 
-    // [8] What's left of the food spoils a little; wild game breeds
-    // (everyone's share of it spoils alike)
-    Map<Resource, Integer> before = new EnumMap<Resource, Integer>(Resource.class);
-    for (Resource r : Food.SPOILAGE_PER_WEEK.keySet()) before.put(r, getResourceQuantity(r));
-    Food.spoil(this);
-    for (Map.Entry<Resource, Integer> b : before.entrySet())
+    // [8] What's left of the food spoils a little (everyone's share of it
+    //  alike); wild game breeds; loose logs and stone build up again. A
+    //  Settlement does this once for its shared stores (see
+    //  TileManager.updateSettlement).
+    if (settlement == null)
     {
-      if (b.getValue() > 0) getMarket().scale(b.getKey(), (double)getResourceQuantity(b.getKey()) / b.getValue());
+      spoilStores(this, getMarket());
+      if (pop.getPopulation() > 0) getMarket().endWeek(this);
+      regrowMaterials();
     }
-    if (pop.getPopulation() > 0) getMarket().endWeek(pop);
     regrowGame();
-    regrowMaterials();
 
     // NOTE - Adventurers no longer wander off on their own each week.
     //  Exploration and founding new settlements is done by Expeditions
     //  (see Expedition.java), launched from a settlement.
+  }
+
+  // A week of spoilage for the food in 'shop''s stores (for a settlement,
+  //  any of its tiles), everyone's share in 'm' shrinking alike
+  public static void spoilStores(Tile shop, Market m)
+  {
+    Map<Resource, Integer> before = new EnumMap<Resource, Integer>(Resource.class);
+    for (Resource r : Food.SPOILAGE_PER_WEEK.keySet()) before.put(r, shop.getResourceQuantity(r));
+    Food.spoil(shop);
+    for (Map.Entry<Resource, Integer> b : before.entrySet())
+    {
+      if (b.getValue() > 0) m.scale(b.getKey(), (double)shop.getResourceQuantity(b.getKey()) / b.getValue());
+    }
   }
 
   // To update the Tile we perform the following

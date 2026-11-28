@@ -177,19 +177,20 @@ public class ProjectTest
         tm.getTile(8, 7).addResource(Resource.LOGS, 100);   // in reach
         tm.getTile(11, 7).addResource(Resource.LOGS, 100);  // too far
         // Another settlement inside the area: its land isn't ours to take.
-        //  (It needs people, or it would be removed as died out.)
-        tm.getTile(6, 7).addResource(Resource.LOGS, 100);
-        tm.getTile(6, 7).getPopulation().pushCreature(new Creature(Creature.Race.HUMAN, Occupation.PEASANT), 2);
-        tm.getTile(6, 7).getPopulation().setRandomnessOverride(true);
-        tm.getTile(6, 7).addResource(Resource.BREAD, 1000);
-        tm.addSettlement(tm.getCoordinate(6, 7));
+        //  (It needs people, or it would be removed as died out. Two tiles
+        //  away: right next door it would be part of ours.)
+        tm.getTile(5, 7).addResource(Resource.LOGS, 100);
+        tm.getTile(5, 7).getPopulation().pushCreature(new Creature(Creature.Race.HUMAN, Occupation.PEASANT), 2);
+        tm.getTile(5, 7).getPopulation().setRandomnessOverride(true);
+        tm.getTile(5, 7).addResource(Resource.BREAD, 1000);
+        tm.addSettlement(tm.getCoordinate(5, 7));
         // Lots of tools needed => lots of lumber => logs
         tm.orderExpedition(home, 1, 0, 0, 1, false).getKit().put(Resource.TOOLS, 500);
         tm.update();
         int took = 100 - tm.getTile(8, 7).getResourceQuantity(Resource.LOGS);
         assertTrue("took " + took, took > 0 && took <= 3 * Project.GATHER_PER_LABORER_PER_WEEK);
         assertEquals(100, tm.getTile(11, 7).getResourceQuantity(Resource.LOGS));
-        assertEquals(100, tm.getTile(6, 7).getResourceQuantity(Resource.LOGS));
+        assertEquals(100, tm.getTile(5, 7).getResourceQuantity(Resource.LOGS));
     }
 
     // ---------------------------------------------------------------

@@ -49,6 +49,7 @@ public class TileManager implements java.io.Serializable
     initialize_map(map_image);
     map_neighbors();
     placeStartingSettlements();
+    regroup();
   }
 
   // A map built from a grid of terrain, terrain[x][y]. No starting
@@ -303,9 +304,26 @@ public class TileManager implements java.io.Serializable
   // Settlements, events, and expeditions
   // ---------------------------------------------------------------------
 
-  // Every settlement on the map: the starting ones plus any founded since
-  // TODO - Replace with a Settlement class (a group of tiles)
+  // Every settled tile on the map: the starting ones plus any founded or
+  //  grown into since. Tiles that touch are grouped into Settlements (see
+  //  regroup).
   private ArrayList<Coordinate> settlements = new ArrayList<Coordinate>();
+  // The settlements: groups of settled tiles that touch on a side
+  private ArrayList<Settlement> settlement_groups = new ArrayList<Settlement>();
+  // Id for the next new Settlement (also picks its name)
+  private int next_settlement_id = 1;
+  // Grouping a loaded world: nothing new is happening, so nothing to log
+  private transient boolean quiet_regroup = false;
+  // The states: political entities that rule settlements (see assignStates)
+  private ArrayList<State> realms = new ArrayList<State>();
+  // Id for the next new State
+  private long next_state_id = 1;
+
+  public List<State> getRealms()
+  {
+    if (realms == null) realms = new ArrayList<State>();
+    return realms;
+  }
   // Everything sent out exploring, including finished ones
   private ArrayList<Expedition> expeditions = new ArrayList<Expedition>();
   // Every project ordered, including finished ones
@@ -325,6 +343,364 @@ public class TileManager implements java.io.Serializable
     return settlements;
   }
 
+  public List<Settlement> getSettlementGroups()
+  {
+    return settlement_groups;
+  }
+
+  // The settlement tile 'c' is part of, or null
+  public Settlement settlementOf(Coordinate c)
+  {
+    if (c == null) return null;
+    Tile t = getTile(c);
+    return t == null ? null : t.getSettlement();
+  }
+
+  // Where trade for the settlement at 'c' is addressed: its seat ('c'
+  //  itself if it isn't in one)
+  public Coordinate seatOf(Coordinate c)
+  {
+    Settlement g = settlementOf(c);
+    return g == null ? c : g.getSeat();
+  }
+
+  // The Policy a tile goes by: its State's, or its own
+  private Policy policyFor(Coordinate c)
+  {
+    State st = states.get(c);
+    return st != null ? st.getPolicy() : map.get(c).getPolicy();
+  }
+
+  // Sides of a tile: N, E, S, W
+  private static final int[][] SIDES = { { 0, -1 }, { 1, 0 }, { 0, 1 }, { -1, 0 } };
+
+  // Group settled tiles that touch on a side into Settlements. Run at the
+  //  start and end of every week (tiles get settled and die out) and when a
+  //  world is loaded.
+  //  - Tiles settled next to a settlement join it, bringing their goods
+  //  - Settlements that grow into each other merge: the one with more
+  //    people keeps its name, seat and prices
+  //  - A settlement cut in two splits: the part with its seat keeps it, the
+  //    other gets a new name and its people's share of the stores
+  //  - A tile that's no longer settled leaves with nothing
+  public void regroup()
+  {
+    if (settlement_groups == null) settlement_groups = new ArrayList<Settlement>();
+    // Touching settled tiles, in the order they were settled
+    LinkedHashSet<Coordinate> todo = new LinkedHashSet<Coordinate>(settlements);
+    List<List<Coordinate>> parts = new ArrayList<List<Coordinate>>();
+    while (!todo.isEmpty())
+    {
+      Coordinate start = todo.iterator().next();
+      todo.remove(start);
+      List<Coordinate> part = new ArrayList<Coordinate>();
+      ArrayDeque<Coordinate> queue = new ArrayDeque<Coordinate>();
+      queue.add(start);
+      while (!queue.isEmpty())
+      {
+        Coordinate c = queue.poll();
+        part.add(c);
+        for (int[] d : SIDES)
+        {
+          Coordinate n = getCoordinate(c.x + d[0], c.y + d[1]);
+          if (n != null && todo.remove(n)) queue.add(n);
+        }
+      }
+      parts.add(part);
+    }
+
+    // The part each existing settlement continues in: the one with its
+    //  seat, else the one with most of its tiles
+    Map<Settlement, Integer> home = new LinkedHashMap<Settlement, Integer>();
+    Map<Settlement, Integer> people = new LinkedHashMap<Settlement, Integer>();
+    Map<Settlement, List<Tile>> old_tiles = new LinkedHashMap<Settlement, List<Tile>>();
+    for (Settlement g : settlement_groups)
+    {
+      people.put(g, g.getPopulation());
+      old_tiles.put(g, new ArrayList<Tile>(g.getTiles()));
+      int best = -1, best_count = 0;
+      for (int i = 0; i < parts.size(); i++)
+      {
+        int count = 0;
+        for (Coordinate c : parts.get(i)) if (getTile(c).getSettlement() == g) count++;
+        if (count == 0) continue;
+        if (parts.get(i).contains(g.getSeat())) { best = i; break; }
+        if (count > best_count) { best = i; best_count = count; }
+      }
+      if (best >= 0) home.put(g, best);
+    }
+
+    ArrayList<Settlement> next = new ArrayList<Settlement>();
+    Map<Settlement, Integer> people_left = new LinkedHashMap<Settlement, Integer>(people);
+    for (int i = 0; i < parts.size(); i++)
+    {
+      List<Coordinate> part = parts.get(i);
+      // Settlements that continue here; the one with most people goes on
+      List<Settlement> here = new ArrayList<Settlement>();
+      for (Map.Entry<Settlement, Integer> h : home.entrySet()) if (h.getValue() == i) here.add(h.getKey());
+      Settlement keep = null;
+      for (Settlement g : here) if (keep == null || people.get(g) > people.get(keep)) keep = g;
+      if (keep == null)
+      {
+        keep = new Settlement(next_settlement_id++, part.get(0), new EnumMap<Resource, Integer>(Resource.class));
+        if (!quiet_regroup) logEvent(String.format("A new settlement, %s, at %s", keep.getName(), part.get(0)));
+      }
+      for (Settlement g : here)
+      {
+        if (g == keep) continue;
+        for (Map.Entry<Resource, Integer> e : g.getStore().entrySet()) keep.addResource(e.getKey(), e.getValue());
+        g.getStore().clear();
+        keep.getMarket().absorb(g.getMarket());
+        if (!quiet_regroup) logEvent(String.format("%s and %s have grown together into one settlement, %s", keep.getName(), g.getName(), keep.getName()));
+        if (keep.getState() == null) keep.setState(g.getState());
+        if (!quiet_regroup && g.getState() != keep.getState() && keep.getState() != null)
+        {
+          logEvent(String.format("%s is now part of %s", g.getName(), keep.getState().getName()));
+        }
+      }
+      // Tiles new to it: newly settled ones bring their goods; ones split
+      //  off another settlement bring their people's share of its stores
+      Map<Settlement, Integer> split_people = new LinkedHashMap<Settlement, Integer>();
+      for (Coordinate c : part)
+      {
+        Tile t = getTile(c);
+        Settlement was = t.getSettlement();
+        if (was == keep || here.contains(was)) continue;
+        if (was == null)
+        {
+          if (t.getResources() != keep.getStore())
+          {
+            for (Map.Entry<Resource, Integer> e : t.getResources().entrySet()) keep.addResource(e.getKey(), e.getValue());
+          }
+          keep.getMarket().absorb(t.getOwnMarket());
+          t.setOwnMarket(null);
+        }
+        else
+        {
+          split_people.merge(was, t.getPopulation().getPopulation(), Integer::sum);
+        }
+      }
+      for (Map.Entry<Settlement, Integer> sp : split_people.entrySet())
+      {
+        Settlement was = sp.getKey();
+        int left = people_left.getOrDefault(was, 0);
+        double share = left > 0 ? Math.min(1.0, (double)sp.getValue() / left) : 0.0;
+        people_left.put(was, left - sp.getValue());
+        for (Map.Entry<Resource, Integer> e : new ArrayList<Map.Entry<Resource, Integer>>(was.getStore().entrySet()))
+        {
+          int q = (int)Math.round(e.getValue() * share);
+          if (q > 0) keep.addResource(e.getKey(), was.extractResource(e.getKey(), q));
+        }
+        Market part_market = new Market();
+        was.getMarket().splitInto(part_market, share);
+        keep.getMarket().absorb(part_market);
+        if (keep.getState() == null) keep.setState(was.getState());
+        if (!quiet_regroup) logEvent(String.format("%s has split off from %s", keep.getName(), was.getName()));
+      }
+      // Its tiles now
+      keep.getTiles().clear();
+      for (Coordinate c : part)
+      {
+        Tile t = getTile(c);
+        t.setSettlement(keep, keep.getStore());
+        keep.getTiles().add(t);
+      }
+      if (!part.contains(keep.getSeat()))
+      {
+        Coordinate seat = part.get(0);
+        for (Coordinate c : part)
+        {
+          Tile t = getTile(c), best = getTile(seat);
+          if (t.getInfrastructureLevel() > best.getInfrastructureLevel()
+              || (t.getInfrastructureLevel() == best.getInfrastructureLevel()
+                  && t.getPopulation().getPopulation() > best.getPopulation().getPopulation()))
+          {
+            seat = c;
+          }
+        }
+        keep.setSeat(seat);
+      }
+      next.add(keep);
+    }
+
+    // Tiles no longer settled leave; a settlement that's gone altogether
+    //  leaves its stores on the last of its tiles
+    for (Settlement g : settlement_groups)
+    {
+      boolean gone = !next.contains(g);
+      boolean stores_given = false;
+      for (Tile t : old_tiles.get(g))
+      {
+        if (t.getSettlement() != g) continue;
+        if (next.contains(g) && g.getTiles().contains(t)) continue;
+        if (gone && !stores_given)
+        {
+          t.setSettlement(null, g.getStore());
+          t.setOwnMarket(g.getMarket());
+          stores_given = true;
+        }
+        else
+        {
+          t.setSettlement(null, new EnumMap<Resource, Integer>(Resource.class));
+        }
+      }
+    }
+    settlement_groups = next;
+    assignStates();
+  }
+
+  // ---------------------------------------------------------------------
+  // States
+  // ---------------------------------------------------------------------
+
+  // Which State each settlement is part of:
+  //  - each starting settlement founds a State (a kingdom ruled from it)
+  //  - a settlement founded by an expedition joins the State of the
+  //    settlement the expedition set out from
+  //  - settlements that grow into each other: the one that goes on keeps
+  //    its State (see regroup)
+  //  Also works out the states of a world saved before there were any.
+  //  Settlements that fit none of these stay independent.
+  private void assignStates()
+  {
+    if (realms == null) realms = new ArrayList<State>();
+    for (Settlement g : settlement_groups)
+    {
+      if (g.getState() != null) continue;
+      for (Coordinate c : starting_settlements)
+      {
+        if (g.contains(c))
+        {
+          foundState(g);
+          break;
+        }
+      }
+    }
+    boolean changed = true;
+    while (changed)
+    {
+      changed = false;
+      for (Settlement g : settlement_groups)
+      {
+        if (g.getState() != null) continue;
+        for (Expedition e : expeditions)
+        {
+          if (e.getFounded() == null || !g.contains(e.getFounded())) continue;
+          Settlement from = settlementOf(e.getHome());
+          if (from == null || from == g || from.getState() == null) continue;
+          g.setState(from.getState());
+          changed = true;
+          if (!quiet_regroup)
+          {
+            logEvent(String.format("%s, founded by an expedition from %s, is part of %s", g.getName(), from.getName(),
+              from.getState().getName()));
+          }
+          break;
+        }
+      }
+    }
+    // Who rules what now; a State with nothing left falls, one that lost
+    //  its capital rules from its biggest settlement
+    for (State st : realms) st.getMembers().clear();
+    for (Settlement g : settlement_groups)
+    {
+      if (g.getState() != null && realms.contains(g.getState())) g.getState().getMembers().add(g);
+    }
+    for (State st : new ArrayList<State>(realms))
+    {
+      if (st.getMembers().isEmpty())
+      {
+        realms.remove(st);
+        if (!quiet_regroup) logEvent(st.getName() + " has fallen: none of its settlements are left");
+        continue;
+      }
+      if (!st.getMembers().contains(st.getCapital()))
+      {
+        Settlement biggest = null;
+        for (Settlement g : st.getMembers()) if (biggest == null || g.getPopulation() > biggest.getPopulation()) biggest = g;
+        st.setCapital(biggest);
+        if (!quiet_regroup) logEvent(st.getName() + " is now ruled from " + biggest.getName());
+      }
+    }
+    computeTerritory();
+  }
+
+  // How far a State's land reaches from each of its settled tiles: the
+  //  5x5 square around it
+  public static final int TERRITORY_RADIUS = 2;
+  // The land each State rules (see computeTerritory); worked out again
+  //  whenever settlements change, so not saved
+  private transient Map<Coordinate, State> territory = new HashMap<Coordinate, State>();
+
+  // A State rules the land within TERRITORY_RADIUS of every tile of its
+  //  settlements (not the sea). Where two States reach the same tile, the
+  //  one whose nearest settled tile is closer has it (square steps first,
+  //  then straight-line distance); a tile exactly halfway belongs to
+  //  neither, which is where the border runs. Settled tiles always belong
+  //  to their own settlement's State.
+  private void computeTerritory()
+  {
+    territory = new HashMap<Coordinate, State>();
+    Map<Coordinate, int[]> best = new HashMap<Coordinate, int[]>();
+    Set<Coordinate> contested = new HashSet<Coordinate>();
+    for (Settlement g : settlement_groups)
+    {
+      State st = g.getState();
+      if (st == null) continue;
+      for (Tile t : g.getTiles())
+      {
+        Coordinate c = t.getCoordinate();
+        for (int dx = -TERRITORY_RADIUS; dx <= TERRITORY_RADIUS; dx++)
+        {
+          for (int dy = -TERRITORY_RADIUS; dy <= TERRITORY_RADIUS; dy++)
+          {
+            Coordinate n = getCoordinate(c.x + dx, c.y + dy);
+            if (n == null || getTile(n).getTileType() == Tile.TileType.SEA) continue;
+            if (settlementOf(n) != null) continue;
+            int[] d = { Math.max(Math.abs(dx), Math.abs(dy)), dx * dx + dy * dy };
+            int[] was = best.get(n);
+            State holder = territory.get(n);
+            if (was == null || d[0] < was[0] || (d[0] == was[0] && d[1] < was[1]))
+            {
+              best.put(n, d);
+              territory.put(n, st);
+              contested.remove(n);
+            }
+            else if (d[0] == was[0] && d[1] == was[1] && holder != st)
+            {
+              contested.add(n);
+            }
+          }
+        }
+      }
+    }
+    for (Coordinate c : contested) territory.remove(c);
+  }
+
+  // Tiles State 'st' rules: its settled tiles and the land around them
+  public int territorySize(State st)
+  {
+    int n = st.getTileCount();
+    if (territory != null) for (State s : territory.values()) if (s == st) n++;
+    return n;
+  }
+
+  // A new State, ruled from settlement 'g' (which leaves any State it was
+  //  part of)
+  public State foundState(Settlement g)
+  {
+    State st = new State(next_state_id++, this, StateType.KINGDOM, "Kingdom of " + g.getName());
+    st.setCapital(g);
+    st.setFounded(Sim.getTick());
+    if (g.getState() != null) g.getState().getMembers().remove(g);
+    g.setState(st);
+    st.getMembers().add(g);
+    if (realms == null) realms = new ArrayList<State>();
+    realms.add(st);
+    if (!quiet_regroup) logEvent(String.format("%s is founded, ruled from %s %s", st.getName(), g.getName(), g.getSeat()));
+    return st;
+  }
+
   public boolean isSettlement(Coordinate c)
   {
     return settlements.contains(getCoordinate(c.x, c.y));
@@ -336,6 +712,8 @@ public class TileManager implements java.io.Serializable
     if (canonical != null && !settlements.contains(canonical))
     {
       settlements.add(canonical);
+      // It joins (or starts) a settlement straight away
+      regroup();
     }
   }
 
@@ -536,15 +914,109 @@ public class TileManager implements java.io.Serializable
   //  neighbours have shared) buy BREAD, paying with goods they can spare
   public void postFoodOrders()
   {
-    for (Coordinate c : settlements)
+    trade.attach(this);
+    for (Settlement g : settlement_groups)
     {
-      Tile t = getTile(c);
-      int need = t.getPopulation().getBreadNeededPerWeek();
+      Tile t = getTile(g.getSeat());
+      int need = g.getBreadNeededPerWeek();
       int want = need * Trade.FOOD_KEEP_WEEKS - Food.total(t);
       if (need > 0 && Food.total(t) < need * SHARE_WANT_WEEKS && want > 0)
       {
-        trade.post(c, Resource.BREAD, want);
+        trade.post(g.getSeat(), Resource.BREAD, want);
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // A settlement's week
+  // ---------------------------------------------------------------------
+
+  // A week for all of settlement 'g''s tiles together: each tile plans its
+  //  food from the settlement's, then all harvest, the settlement's market
+  //  runs once, all craft, everyone eats from the shared stores, and the
+  //  stores spoil and regrow once
+  private void updateSettlement(Settlement g)
+  {
+    List<Tile> tiles = new ArrayList<Tile>(g.getTiles());
+    if (tiles.isEmpty()) return;
+    planSettlementFood(g);
+    for (Tile t : tiles) t.beginWeek(policyFor(t.getCoordinate()));
+    for (Tile t : tiles) t.harvestPhase(t.getWeekLabor());
+    Map<Occupation, Double> work = new EnumMap<Occupation, Double>(Occupation.class);
+    for (Tile t : tiles)
+    {
+      for (Map.Entry<Occupation, Double> e : t.atWork(t.getWeekLabor()).entrySet()) work.merge(e.getKey(), e.getValue(), Double::sum);
+    }
+    if (g.getPopulation() > 0) g.getMarket().trade(g, work);
+    for (Tile t : tiles)
+    {
+      t.craftPhase(t.getWeekLabor());
+      t.clearFields();
+    }
+    // Meals from the shared stores; if there isn't enough, each tile gets
+    //  its share of what there is
+    int needed = g.getBreadNeededPerWeek();
+    int eaten = g.getPopulation() > 0 ? g.getMarket().feed(g, needed) : 0;
+    int[] share = new int[tiles.size()];
+    int given = 0;
+    for (int i = 0; i < tiles.size(); i++)
+    {
+      int need = tiles.get(i).getPopulation().getBreadNeededPerWeek();
+      share[i] = needed > 0 ? (int)((long)eaten * need / needed) : 0;
+      given += share[i];
+    }
+    for (int i = 0; given < eaten && i < tiles.size(); i++, given++) share[i]++;
+    for (int i = 0; i < tiles.size(); i++)
+    {
+      tiles.get(i).finishWeek(policyFor(tiles.get(i).getCoordinate()), share[i]);
+    }
+    Tile.spoilStores(tiles.get(0), g.getMarket());
+    if (g.getPopulation() > 0) g.getMarket().endWeek(g);
+    // Loose logs and stone build up again towards what all its land holds
+    for (Map.Entry<Resource, Double> r : Tile.REGROWTH_PER_YEAR.entrySet())
+    {
+      int cap = 0;
+      for (Tile t : tiles) cap += t.getNatural(r.getKey());
+      int have = g.getResourceQuantity(r.getKey());
+      if (cap <= 0 || have >= cap) continue;
+      int grow = Math.min(cap - have, Sim.roundStochastic(cap * Sim.perTick(r.getValue())));
+      if (grow > 0) g.addResource(r.getKey(), grow);
+    }
+  }
+
+  // Food is planned for the settlement as a whole: its farm tiles feed its
+  //  town. Tiles only retrain for food when the whole settlement makes too
+  //  little, and the shortfall is shared out among the tiles that make less
+  //  than they eat (or by people, if none does).
+  private void planSettlementFood(Settlement g)
+  {
+    List<Tile> tiles = g.getTiles();
+    double production = 0.0, target = 0.0, needed = 0.0;
+    double[] own_short = new double[tiles.size()];
+    double[] need = new double[tiles.size()];
+    double own_total = 0.0, need_total = 0.0;
+    for (int i = 0; i < tiles.size(); i++)
+    {
+      double[] o = tiles.get(i).foodOutlook();
+      production += o[0];
+      target += o[1];
+      needed += o[2];
+      own_short[i] = Math.max(0.0, o[1] - o[0]);
+      own_total += own_short[i];
+      need[i] = o[2];
+      need_total += o[2];
+    }
+    // This week's hunt is work too (it's in the stores already)
+    double meat = g.getResourceQuantity(Resource.MEAT);
+    double stores = Food.total(tiles.get(0));
+    double expected = stores + production;
+    production += meat;
+    boolean urgent = expected < needed;
+    double shortfall = (production < target || urgent) ? Math.max(target - production, needed - expected) : 0.0;
+    for (int i = 0; i < tiles.size(); i++)
+    {
+      double weight = own_total > 0.0 ? own_short[i] / own_total : (need_total > 0.0 ? need[i] / need_total : 0.0);
+      tiles.get(i).setGroupFood(shortfall * weight, urgent);
     }
   }
 
@@ -572,7 +1044,9 @@ public class TileManager implements java.io.Serializable
   public void resourceExpeditions()
   {
     keepTradeJobsStaffed();
-    for (Coordinate c : new ArrayList<Coordinate>(settlements))
+    List<Coordinate> seats = new ArrayList<Coordinate>();
+    for (Settlement g : settlement_groups) seats.add(g.getSeat());
+    for (Coordinate c : seats)
     {
       // First choice: a trading partner whose land can produce it starts to
       //  (cheaper than founding somewhere new)
@@ -584,7 +1058,7 @@ public class TileManager implements java.io.Serializable
         }
       }
     }
-    for (Coordinate c : new ArrayList<Coordinate>(settlements))
+    for (Coordinate c : seats)
     {
       Tile t = getTile(c);
       if (!t.getAutoExpeditions()) continue;
@@ -1215,6 +1689,21 @@ public class TileManager implements java.io.Serializable
   {
     in.defaultReadObject();
     map_neighbors();
+    // Saved before tiles were grouped into settlements
+    if (settlement_groups == null)
+    {
+      settlement_groups = new ArrayList<Settlement>();
+      next_settlement_id = 1;
+    }
+    // Saved before there were States
+    if (realms == null)
+    {
+      realms = new ArrayList<State>();
+      next_state_id = 1;
+    }
+    quiet_regroup = true;
+    regroup();
+    quiet_regroup = false;
   }
 
   private void map_neighbors()
@@ -1372,7 +1861,12 @@ public class TileManager implements java.io.Serializable
   {
     if (verifyCoordRange(coord))
     {
-      return states.get(coordinates[coord.x][coord.y]);
+      Coordinate c = coordinates[coord.x][coord.y];
+      State claimed = states.get(c);
+      if (claimed != null) return claimed;
+      Settlement g = settlementOf(c);
+      if (g != null) return g.getState();
+      return territory == null ? null : territory.get(c);
     }
     return null;
   }
@@ -1879,33 +2373,38 @@ public class TileManager implements java.io.Serializable
   {
     // Printed only if something happens this week (see Sim.HeaderedStream)
     Sim.setWeekHeader("------------- " + Sim.getDateString() + " -------------");
+    // Tiles settled or emptied since last week join or leave settlements
+    regroup();
+    trade.attach(this);
     // 0 - Hunters bring in this week's MEAT
     for (Coordinate s : settlements)
     {
       hunt(s);
     }
 
-    // 1 - Update all Tiles as independent entities
+    // 1 - Update the Tiles: those in a Settlement together (one market,
+    //  one food plan, shared meals), the rest on their own
     max_population = 0;
+    for (int i = 0; i < width; i++)
+    {
+      for (int j = 0; j < height; j++)
+      {
+        Coordinate coord = coordinates[i][j];
+        if (coord == null || map.get(coord).getSettlement() != null) continue;
+        map.get(coord).update(policyFor(coord));
+      }
+    }
+    for (Settlement g : new ArrayList<Settlement>(settlement_groups))
+    {
+      updateSettlement(g);
+    }
     for (int i = 0; i < width; i++)
     {
       for (int j = 0; j < height; j++)
       {
         if (coordinates[i][j] != null)
         {
-          Coordinate coord = coordinates[i][j];
-          // Case 1 : Tile has no government
-          if (states.get(coord) == null)
-          {
-            map.get(coord).update();
-          }
-          // Case 2 : A State owns the Tile
-          else
-          {
-            State s = states.get(coord);
-            map.get(coord).update(s.getPolicy());
-          }
-          max_population = Math.max(map.get(coord).getPopulation().getPopulation(), max_population);
+          max_population = Math.max(map.get(coordinates[i][j]).getPopulation().getPopulation(), max_population);
         }
       }
     }
@@ -1933,13 +2432,21 @@ public class TileManager implements java.io.Serializable
     // 1.1.1 - At the end of each year, how each settlement's people fared
     if (Sim.getWeekOfYear() == Sim.WEEKS_PER_YEAR - 1)
     {
-      for (Coordinate s : settlements)
+      for (Settlement g : settlement_groups)
       {
-        Population pop = map.get(s).getPopulation();
-        int[] counts = pop.getDemographics().drainCounts();
-        logEvent(String.format("%s year %d: %d born, %d died of age or sickness, %d came of age. Now %d adults "
-          + "and %d children", s, Sim.getYear(), counts[0], counts[1], counts[2], pop.getAdultCount(),
-          pop.getChildCount()));
+        int[] total = new int[3];
+        int adults = 0, children = 0;
+        for (Tile t : g.getTiles())
+        {
+          Population pop = t.getPopulation();
+          int[] counts = pop.getDemographics().drainCounts();
+          for (int k = 0; k < 3; k++) total[k] += counts[k];
+          adults += pop.getAdultCount();
+          children += pop.getChildCount();
+        }
+        logEvent(String.format("%s %s year %d: %d born, %d died of age or sickness, %d came of age. Now %d adults "
+          + "and %d children on %d tiles", g.getName(), g.getSeat(), Sim.getYear(), total[0], total[1], total[2],
+          adults, children, g.getTiles().size()));
       }
       for (String line : trade.drainYear())
       {
@@ -1986,7 +2493,8 @@ public class TileManager implements java.io.Serializable
     {
       payUpkeep(c);
     }
-    shareFood();
+    // (Neighbouring settled tiles are one settlement with shared stores, so
+    //  shareFood isn't needed any more)
     postFoodOrders();
     for (Coordinate c : new ArrayList<Coordinate>(settlements))
     {
@@ -2025,6 +2533,9 @@ public class TileManager implements java.io.Serializable
     {
       e.update(this);
     }
+
+    // 6.2 - Tiles settled or emptied this week join or leave settlements
+    regroup();
 
     // 7 - One week has passed
     Sim.advance();

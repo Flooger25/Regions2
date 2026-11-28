@@ -93,8 +93,18 @@ public class Trade implements java.io.Serializable
     public final Coordinate to;
     public final Map<Resource, Integer> goods;
     public final long arrives;
+    // The tiles it travels through, 'from' to 'to' (null for carts set out
+    //  before carts followed roads: they go straight), and when it set out
+    public final List<Coordinate> path;
+    public final long set_out;
     public Shipment(Coordinate from, Coordinate to, Map<Resource, Integer> goods, long arrives)
     {
+      this(from, to, goods, arrives, null, -1);
+    }
+    public Shipment(Coordinate from, Coordinate to, Map<Resource, Integer> goods, long arrives, List<Coordinate> path, long set_out)
+    {
+      this.path = path;
+      this.set_out = set_out;
       this.from = from;
       this.to = to;
       this.goods = goods;
@@ -107,6 +117,120 @@ public class Trade implements java.io.Serializable
   // Last week's orders and what was bought against them (for display)
   private Map<Coordinate, Map<Resource, Integer>> last_orders = new LinkedHashMap<Coordinate, Map<Resource, Integer>>();
   private final ArrayList<Shipment> in_transit = new ArrayList<Shipment>();
+
+  // Carts follow the safest path on foot between two settlements (the one
+  //  expeditions take, TileManager.findSafestPath). A trip takes the
+  //  minutes to cross each tile on it (Tile.getTravelTime) at
+  //  CART_MINUTES_PER_WEEK: on unworn grassland that's TRAVEL_TILES_PER_WEEK
+  //  tiles a week; rough land is slower, worn roads faster. Each load wears
+  //  the road along its path (Tile.migrate), so busy routes become roads,
+  //  which makes them quicker and safer.
+  public static final double CART_MINUTES_PER_WEEK =
+    TRAVEL_TILES_PER_WEEK * Tile.travelTime(Tile.TileType.GRASSLAND, 1.0, 0);
+  // Road use a load adds to each tile it passes: one per this much BREAD
+  //  it's worth (a person walking adds one)
+  public static final double BREAD_PER_ROAD_USE = 10.0;
+  // Weeks a route is kept before its path is worked out again (roads change)
+  public static final int ROUTE_REFRESH_WEEKS = 4;
+
+  // A way between two settlements
+  public static class Route
+  {
+    // Tiles from start to end, both included
+    public final List<Coordinate> path;
+    public final int weeks;
+    public final double minutes;
+    // Whether it's a path on land (false: no way by land, so straight)
+    public final boolean by_land;
+    final long found;
+    Route(List<Coordinate> path, int weeks, double minutes, boolean by_land, long found)
+    {
+      this.path = path;
+      this.weeks = weeks;
+      this.minutes = minutes;
+      this.by_land = by_land;
+      this.found = found;
+    }
+  }
+  // Routes worked out lately; not saved (worked out again when needed)
+  private transient Map<String, Route> routes;
+
+  // The way carts go from 'a' to 'b' now
+  public Route route(TileManager tm, Coordinate a, Coordinate b)
+  {
+    if (routes == null) routes = new HashMap<String, Route>();
+    String key = a + ">" + b;
+    Route r = routes.get(key);
+    if (r != null && Sim.getTick() - r.found < ROUTE_REFRESH_WEEKS && Sim.getTick() >= r.found) return r;
+    ArrayList<Coordinate> walk = tm.findSafestPath(a, b);
+    List<Coordinate> path = new ArrayList<Coordinate>();
+    path.add(a);
+    double minutes = 0.0;
+    if (walk == null)
+    {
+      path.add(b);
+      minutes = a.distance(b) / TRAVEL_TILES_PER_WEEK * CART_MINUTES_PER_WEEK;
+    }
+    else
+    {
+      Coordinate prev = a;
+      for (Coordinate c : walk)
+      {
+        double step = tm.getTile(c).getTravelTime();
+        if (c.x != prev.x && c.y != prev.y) step *= Math.sqrt(2.0);
+        minutes += step;
+        path.add(c);
+        prev = c;
+      }
+    }
+    int weeks = (int)Math.max(1, Math.ceil(minutes / CART_MINUTES_PER_WEEK - 1e-9));
+    r = new Route(path, weeks, minutes, walk != null, Sim.getTick());
+    routes.put(key, r);
+    return r;
+  }
+
+  // A load worth 'value' wears the road along 'path'
+  private static void wear(TileManager tm, List<Coordinate> path, double value)
+  {
+    int use = (int)Math.max(1, Math.round(value / BREAD_PER_ROAD_USE));
+    for (Coordinate c : path) tm.getTile(c).migrate(use);
+  }
+
+  // One sale between settlements, kept for HISTORY_WEEKS (for the Trade map)
+  public static class Sale implements java.io.Serializable
+  {
+    private static final long serialVersionUID = 1L;
+    public final long tick;
+    public final Coordinate from;
+    public final Coordinate to;
+    public final Resource good;
+    public final int qty;
+    public final Map<Resource, Integer> payment;
+    public Sale(long tick, Coordinate from, Coordinate to, Resource good, int qty, Map<Resource, Integer> payment)
+    {
+      this.tick = tick;
+      this.from = from;
+      this.to = to;
+      this.good = good;
+      this.qty = qty;
+      this.payment = payment;
+    }
+    // What the goods were worth, in BREAD (Trade.VALUE)
+    public double value()
+    {
+      return qty * VALUE.getOrDefault(good, 0.0);
+    }
+  }
+  // Weeks of sales kept
+  public static final int HISTORY_WEEKS = 52;
+  // Sales in the last HISTORY_WEEKS, oldest first
+  private ArrayList<Sale> history = new ArrayList<Sale>();
+
+  public List<Sale> getHistory()
+  {
+    if (history == null) history = new ArrayList<Sale>();
+    return history;
+  }
   // Weeks in a row each (buyer, resource) order found no seller at all
   private final Map<String, Integer> unmet_weeks = new HashMap<String, Integer>();
   // This year's totals: "seller>buyer" -> goods sold and payment received
@@ -115,11 +239,27 @@ public class Trade implements java.io.Serializable
   // Trade routes already announced in the event log
   private final Set<String> announced = new HashSet<String>();
 
+  // The world, so orders from any tile of a Settlement go to its seat (it
+  //  buys and sells as one). Set by TileManager every week; not saved.
+  private transient TileManager world;
+
+  public void attach(TileManager tm)
+  {
+    world = tm;
+  }
+
+  // Where trade for tile 'c' is addressed: its settlement's seat
+  private Coordinate seat(Coordinate c)
+  {
+    return world == null ? c : world.seatOf(c);
+  }
+
   // Ask to buy 'qty' of 'r' for 'buyer' this week (adds to any order already
   //  posted). What's already on its way to the buyer is taken off.
   public void post(Coordinate buyer, Resource r, int qty)
   {
     if (!tradable(r) || qty <= 0) return;
+    buyer = seat(buyer);
     int want = qty - inTransit(buyer, r);
     if (want <= 0) return;
     orders.computeIfAbsent(buyer, k -> new EnumMap<Resource, Integer>(Resource.class)).merge(r, want, Integer::sum);
@@ -128,6 +268,7 @@ public class Trade implements java.io.Serializable
   // How much of 'r' is on its way to 'c'
   public int inTransit(Coordinate c, Resource r)
   {
+    c = seat(c);
     int n = 0;
     for (Shipment s : in_transit)
     {
@@ -144,14 +285,14 @@ public class Trade implements java.io.Serializable
   // Orders 'c' posted last week (what it's trying to buy)
   public Map<Resource, Integer> getOrders(Coordinate c)
   {
-    Map<Resource, Integer> m = last_orders.get(c);
+    Map<Resource, Integer> m = last_orders.get(seat(c));
     return m == null ? Collections.<Resource, Integer>emptyMap() : m;
   }
 
   // Weeks in a row nobody in range could sell 'r' to 'c'
   public int getUnmetWeeks(Coordinate c, Resource r)
   {
-    return unmet_weeks.getOrDefault(c + ">" + r, 0);
+    return unmet_weeks.getOrDefault(seat(c) + ">" + r, 0);
   }
 
   public Map<String, Map<Resource, Integer>> getYearSold()
@@ -173,16 +314,22 @@ public class Trade implements java.io.Serializable
   public static int keep(TileManager tm, Coordinate c, Resource r)
   {
     Tile t = tm.getTile(c);
+    // A settlement keeps enough for all its tiles
+    Settlement g = t.getSettlement();
+    List<Tile> tiles = g != null ? g.getTiles() : Collections.singletonList(t);
     int keep = 0;
-    if (isFood(r))
+    for (Tile each : tiles)
     {
-      keep += t.getPopulation().getBreadNeededPerWeek() * FOOD_KEEP_WEEKS;
-    }
-    keep += Infrastructure.upkeepPerYear(t.getInfrastructureLevel()).getOrDefault(r, 0);
-    keep += t.getTrainingMaterialsNeeded().getOrDefault(r, 0);
-    for (Project p : tm.getActiveProjects(c))
-    {
-      keep += Math.max(0, p.getKit().getOrDefault(r, 0) - p.getStore().getOrDefault(r, 0));
+      if (isFood(r))
+      {
+        keep += each.getPopulation().getBreadNeededPerWeek() * FOOD_KEEP_WEEKS;
+      }
+      keep += Infrastructure.upkeepPerYear(each.getInfrastructureLevel()).getOrDefault(r, 0);
+      keep += each.getTrainingMaterialsNeeded().getOrDefault(r, 0);
+      for (Project p : tm.getActiveProjects(each.getCoordinate()))
+      {
+        keep += Math.max(0, p.getKit().getOrDefault(r, 0) - p.getStore().getOrDefault(r, 0));
+      }
     }
     // Something it's trying to buy, it won't sell
     Map<Resource, Integer> mine = tm.getTrade().getOrders(c);
@@ -217,15 +364,20 @@ public class Trade implements java.io.Serializable
 
   public void step(TileManager tm)
   {
+    attach(tm);
     deliver(tm);
-    // Sellers in range of each buyer, nearest first
+    // Forget sales older than HISTORY_WEEKS
+    getHistory().removeIf(s -> Sim.getTick() - s.tick >= HISTORY_WEEKS);
+    // Sellers in range of each buyer, nearest first: one per settlement
+    //  (its seat), not counting the buyer's own
     for (Map.Entry<Coordinate, Map<Resource, Integer>> b : orders.entrySet())
     {
       Coordinate buyer = b.getKey();
       if (!tm.isSettlement(buyer)) continue;
       List<Coordinate> sellers = new ArrayList<Coordinate>();
-      for (Coordinate s : tm.getSettlements())
+      for (Settlement g : tm.getSettlementGroups())
       {
+        Coordinate s = g.getSeat();
         if (s != buyer && s.distance(buyer) <= TRADE_RANGE) sellers.add(s);
       }
       sellers.sort((x, y) -> Double.compare(x.distance(buyer), y.distance(buyer)));
@@ -318,13 +470,25 @@ public class Trade implements java.io.Serializable
     st.extractResource(r, qty);
     if (isFood(r)) st.addFoodSold(qty);
     for (Map.Entry<Resource, Integer> p : payment.entrySet()) bt.extractResource(p.getKey(), p.getValue());
-    long arrives = Sim.getTick() + Math.max(1, (long)Math.ceil(seller.distance(buyer) / TRAVEL_TILES_PER_WEEK));
+    // Along the road between them; the payment goes back the same way
+    Route way = route(tm, seller, buyer);
+    long arrives = Sim.getTick() + way.weeks;
+    List<Coordinate> back = new ArrayList<Coordinate>(way.path);
+    Collections.reverse(back);
     Map<Resource, Integer> goods = new EnumMap<Resource, Integer>(Resource.class);
     goods.put(r, qty);
-    in_transit.add(new Shipment(seller, buyer, goods, arrives));
-    in_transit.add(new Shipment(buyer, seller, payment, arrives));
+    in_transit.add(new Shipment(seller, buyer, goods, arrives, way.path, Sim.getTick()));
+    in_transit.add(new Shipment(buyer, seller, payment, arrives, back, Sim.getTick()));
+    if (way.by_land)
+    {
+      double paid_value = 0.0;
+      for (Map.Entry<Resource, Integer> p : payment.entrySet()) paid_value += p.getValue() * VALUE.getOrDefault(p.getKey(), 0.0);
+      wear(tm, way.path, qty * unit);
+      wear(tm, way.path, paid_value);
+    }
     String route = seller + ">" + buyer;
     year_sold.computeIfAbsent(route, k -> new EnumMap<Resource, Integer>(Resource.class)).merge(r, qty, Integer::sum);
+    getHistory().add(new Sale(Sim.getTick(), seller, buyer, r, qty, new EnumMap<Resource, Integer>(payment)));
     for (Map.Entry<Resource, Integer> p : payment.entrySet())
     {
       year_paid.computeIfAbsent(route, k -> new EnumMap<Resource, Integer>(Resource.class)).merge(p.getKey(), p.getValue(), Integer::sum);

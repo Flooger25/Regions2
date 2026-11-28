@@ -74,7 +74,7 @@ public class MarketTest
         t.addProduced(Occupation.FARMER, Resource.BREAD, 10 * WEEK * 3);
         int eaten = m.feed(t, 10 * WEEK);
         assertEquals(10 * WEEK, eaten);
-        m.endWeek(t.getPopulation());
+        m.endWeek(t);
         assertTrue(m.getRelief(Occupation.PEASANT) > 0.0);
         assertEquals(0.0, m.getRelief(Occupation.FARMER), 1e-9);
     }

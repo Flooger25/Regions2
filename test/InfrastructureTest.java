@@ -216,8 +216,8 @@ public class InfrastructureTest
         tm.overflow(home);
         int cap = Infrastructure.popCap(0);
         assertTrue(t.getPopulation().getPopulation() <= cap);
-        // They went to one side neighbour, which is now a settlement, with
-        //  their share of the bread
+        // They went to one side neighbour, which is now settled and part of
+        //  the same settlement: the bread is shared, not split
         Coordinate dest = null;
         for (Coordinate n : Infrastructure.ringNeighbours(tm, home))
         {
@@ -228,7 +228,9 @@ public class InfrastructureTest
         assertTrue(tm.getTile(dest).getAutoUpgrade());
         int moved = tm.getTile(dest).getPopulation().getPopulation();
         assertEquals(80, moved + t.getPopulation().getPopulation());
-        assertEquals(8000.0 * moved / 80, tm.getTile(dest).getResourceQuantity(Resource.BREAD), 1.0);
+        assertTrue(tm.settlementOf(dest) == tm.settlementOf(home));
+        assertEquals(8000, tm.getTile(dest).getResourceQuantity(Resource.BREAD));
+        assertEquals(8000, t.getResourceQuantity(Resource.BREAD));
         // Not again straight away
         t.getPopulation().pushCreature(new Creature(Creature.Race.HUMAN, Occupation.FARMER), 30);
         tm.overflow(home);
