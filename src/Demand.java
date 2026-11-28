@@ -1,7 +1,9 @@
 import java.util.*;
 
-public class Demand
+public class Demand implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
     private Resource resource;
     private int requested;
     private int needed;
@@ -25,6 +27,11 @@ public class Demand
     public int getDemand()
     {
         return needed;
+    }
+
+    public Resource getResource()
+    {
+        return resource;
     }
 
     public Boolean serviceDemand(Resource r, int n)

@@ -1,4 +1,6 @@
-public class Coordinate {
+public class Coordinate implements java.io.Serializable {
+  private static final long serialVersionUID = 1L;
+
 
   // Distance from SW-most corner to the East by tiles
   public int x;

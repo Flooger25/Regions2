@@ -4,8 +4,10 @@ import java.awt.Color;
 import java.awt.image.BufferedImage;
 import javax.imageio.ImageIO;
 
-public class TileManager
+public class TileManager implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
   public static final Double hypotenuse = 1.4142135623730951;
   private int width;
   private int height;
@@ -15,6 +17,10 @@ public class TileManager
   private Map<Coordinate, State> states;
   // Coordinates => Paths on Coordinate
   private Map<Coordinate, ArrayList<Path>> paths;
+
+  // Track maximum population seen in one update. Used for
+  //  printing population density in Panel.java
+  public int max_population = 0;
 
   public TileManager(int width, int height)
   {
@@ -42,12 +48,48 @@ public class TileManager
 
     initialize_map(map_image);
     map_neighbors();
+    placeStartingSettlements();
+  }
+
+  // A map built from a grid of terrain, terrain[x][y]. No starting
+  //  settlements. Mostly for tests.
+  public TileManager(Tile.TileType[][] terrain)
+  {
+    this.width = terrain.length;
+    this.height = terrain[0].length;
+
+    this.coordinates = new Coordinate[width][height];
+    this.map = new Hashtable<Coordinate, Tile>();
+    this.states = new Hashtable<Coordinate, State>();
+    this.paths = new Hashtable<Coordinate, ArrayList<Path>>();
+
+    for (int i = 0; i < width; i++)
+    {
+      for (int j = 0; j < height; j++)
+      {
+        Coordinate c = new Coordinate(i, j);
+        coordinates[i][j] = c;
+        paths.put(c, new ArrayList<Path>());
+        map.put(c, new Tile(terrain[i][j], c));
+      }
+    }
+    map_neighbors();
+  }
+
+  public int getWidth()
+  {
+    return width;
+  }
+
+  public int getHeight()
+  {
+    return height;
   }
 
   // Create a randomized canvas
   private void initialize_map()
   {
-    Random rand = new Random();
+    Random rand = Sim.rng;
     for (int i = 0; i < width; i++)
     {
       for (int j = 0; j < height; j++)
@@ -75,6 +117,11 @@ public class TileManager
   {
     File f = new File(map_image);
     BufferedImage img;
+    if (!f.isFile())
+    {
+      throw new IllegalArgumentException("Map image not found: " + f.getAbsolutePath()
+        + " (paths are relative to the folder you launch from; run run.bat from the Regions2 folder)");
+    }
 
     try
     {
@@ -92,17 +139,6 @@ public class TileManager
           Color color = new Color(pixel, true);
           // Create new tile based off colors
           map.put(c, new Tile(color, c));
-          // TODO - Remove DEBUG
-          if (i == 23 && j == 9)
-          {
-            System.out.println("\n\n EDDIE adding i==23 & j==9");
-            Tile t = map.get(c);
-            t.getPopulation().pushCreature(new Creature(Creature.Race.HUMAN, Occupation.FARMER), 990);
-            t.getPopulation().pushCreature(new Creature(Creature.Race.HUMAN, Occupation.ADVENTURER), 10);
-            t.setAutoUpgrade(true);
-            t.addResource(Resource.CP, 1000);
-            // addState(new State(0, this, StateType.KINGDOM, "Kingdom"), new Coordinate(23, 9));
-          }
         }
       }
     }
@@ -110,6 +146,1057 @@ public class TileManager
     {
       e.printStackTrace();
     }
+  }
+
+  // How far apart, in tiles, the starting settlements are placed
+  public static final int starting_settlement_spacing = 20;
+  // How far off 'starting_settlement_spacing' the second settlement may be
+  public static final int starting_settlement_slack = 2;
+
+  // Coordinates of the starting settlements, in the order they were placed
+  private ArrayList<Coordinate> starting_settlements = new ArrayList<Coordinate>();
+
+  public ArrayList<Coordinate> getStartingSettlements()
+  {
+    return starting_settlements;
+  }
+
+  // TODO - Replace with real settlements. For now: two farming villages
+  //  about 'starting_settlement_spacing' tiles apart.
+  // 1. The first goes on a random GRASSLAND tile (FARMERs can only grow WHEAT
+  //    on grassland). Falls back to any land if there is no grassland.
+  // 2. The second goes on a random tile of the same kind that is
+  //    spacing +/- slack tiles away. If the map is too small for that, the
+  //    tile whose distance is closest to the spacing is used.
+  // Uses Sim.rng, so the same seed gives the same starting tiles.
+  private void placeStartingSettlements()
+  {
+    ArrayList<Coordinate> candidates = new ArrayList<Coordinate>();
+    for (int i = 0; i < width; i++)
+    {
+      for (int j = 0; j < height; j++)
+      {
+        if (map.get(coordinates[i][j]).getTileType() == Tile.TileType.GRASSLAND)
+        {
+          candidates.add(coordinates[i][j]);
+        }
+      }
+    }
+    if (candidates.isEmpty())
+    {
+      for (int i = 0; i < width; i++)
+      {
+        for (int j = 0; j < height; j++)
+        {
+          if (map.get(coordinates[i][j]).getTileType() != Tile.TileType.SEA)
+          {
+            candidates.add(coordinates[i][j]);
+          }
+        }
+      }
+    }
+    if (candidates.isEmpty())
+    {
+      System.out.println("WARNING - No land on the map, no starting settlements placed");
+      return;
+    }
+
+    Random rand = Sim.rng;
+    Coordinate first = candidates.get(rand.nextInt(candidates.size()));
+
+    // Tiles at about the right distance from the first settlement
+    ArrayList<Coordinate> in_range = new ArrayList<Coordinate>();
+    Coordinate closest = null;
+    double closest_error = Double.MAX_VALUE;
+    for (Coordinate c : candidates)
+    {
+      if (c == first) continue;
+      double error = Math.abs(first.distance(c) - starting_settlement_spacing);
+      if (error <= starting_settlement_slack)
+      {
+        in_range.add(c);
+      }
+      if (error < closest_error)
+      {
+        closest_error = error;
+        closest = c;
+      }
+    }
+    Coordinate second = in_range.isEmpty() ? closest : in_range.get(rand.nextInt(in_range.size()));
+
+    addStartingSettlement(first);
+    if (second != null)
+    {
+      addStartingSettlement(second);
+      System.out.println(String.format("INFO - Starting settlements at %s and %s, %.1f tiles apart",
+        first, second, first.distance(second)));
+    }
+  }
+
+  // Cleared fields a starting settlement begins with (room for its 44
+  //  farmers to grow)
+  public static final int STARTING_FIELDS = 60;
+
+  // Weeks of BREAD a starting settlement begins with
+  public static final int STARTING_BREAD_WEEKS = 4;
+
+  // Children per adult in a starting village (Statistics.xlsx: ~20.8% of
+  //  people are 0-13, i.e. about 0.26 children per adult)
+  public static final double STARTING_CHILDREN_PER_ADULT = 20.8 / 79.2;
+
+  // A starting farming village of 110 adults and their children that can
+  //  feed itself:
+  //  - 44 FARMERs and 14 MILLERs feed ~140 at infrastructure 1
+  //  - 52 LABORERs help farm or mill when food runs short, gather, and can
+  //    be trained into anything else the village needs
+  //  - ~29 children, who follow their parents' trades when they grow up
+  //  - STARTING_BREAD_WEEKS of BREAD to get through the first weeks
+  private void addStartingSettlement(Coordinate c)
+  {
+    Tile t = map.get(c);
+    Population pop = t.getPopulation();
+    pop.pushCreature(new Creature(Creature.Race.HUMAN, Occupation.FARMER), 44);
+    pop.pushCreature(new Creature(Creature.Race.HUMAN, Occupation.MILLER), 14);
+    pop.pushCreature(new Creature(Creature.Race.HUMAN, Occupation.LABORER), 52);
+    addStartingChildren(pop, (int)Math.round(pop.getAdultCount() * STARTING_CHILDREN_PER_ADULT));
+    // An established village: its fields are already cleared
+    t.setFields(STARTING_FIELDS);
+    t.addResource(Resource.BREAD, t.getPopulation().getBreadNeededPerWeek() * STARTING_BREAD_WEEKS);
+    // An established village is already at infrastructure 1, and builds on
+    //  from there by itself
+    t.setInfrastructureLevel(1);
+    t.setAutoUpgrade(true);
+    t.setAutoExpeditions(true);
+    t.addResource(Resource.CP, 1000);
+    t.addResource(Resource.LUMBER, 100);
+    starting_settlements.add(c);
+    addSettlement(c);
+  }
+
+  // Give 'pop' 'n' children of every age 0-13, half boys and half girls,
+  //  following their parents' occupations in proportion
+  private static void addStartingChildren(Population pop, int n)
+  {
+    Map<Occupation, Integer> jobs = new EnumMap<Occupation, Integer>(Occupation.class);
+    int adults = 0;
+    for (Map.Entry<Creature, Integer> e : pop.getCreatureList().entrySet())
+    {
+      jobs.merge(e.getKey().getOccupation(), e.getValue(), Integer::sum);
+      adults += e.getValue();
+    }
+    Map<Occupation, int[][]> kids = new EnumMap<Occupation, int[][]>(Occupation.class);
+    int placed = 0;
+    for (Map.Entry<Occupation, Integer> j : jobs.entrySet())
+    {
+      int share = (int)Math.round((double)n * j.getValue() / Math.max(1, adults));
+      int[][] cells = new int[2][Demographics.ADULT_AGE];
+      for (int i = 0; i < share && placed < n; i++, placed++)
+      {
+        cells[placed % 2][(placed / 2) % Demographics.ADULT_AGE]++;
+      }
+      kids.put(j.getKey(), cells);
+    }
+    pop.getDemographics().addChildren(kids);
+  }
+
+  // ---------------------------------------------------------------------
+  // Settlements, events, and expeditions
+  // ---------------------------------------------------------------------
+
+  // Every settlement on the map: the starting ones plus any founded since
+  // TODO - Replace with a Settlement class (a group of tiles)
+  private ArrayList<Coordinate> settlements = new ArrayList<Coordinate>();
+  // Everything sent out exploring, including finished ones
+  private ArrayList<Expedition> expeditions = new ArrayList<Expedition>();
+  // Every project ordered, including finished ones
+  private ArrayList<Project> projects = new ArrayList<Project>();
+  // Trade between settlements (buy orders, shipments)
+  private final Trade trade = new Trade();
+
+  public Trade getTrade()
+  {
+    return trade;
+  }
+  // Notable things that happened, oldest first, for the GUI's event log
+  private ArrayList<String> event_log = new ArrayList<String>();
+
+  public ArrayList<Coordinate> getSettlements()
+  {
+    return settlements;
+  }
+
+  public boolean isSettlement(Coordinate c)
+  {
+    return settlements.contains(getCoordinate(c.x, c.y));
+  }
+
+  public void addSettlement(Coordinate c)
+  {
+    Coordinate canonical = getCoordinate(c.x, c.y);
+    if (canonical != null && !settlements.contains(canonical))
+    {
+      settlements.add(canonical);
+    }
+  }
+
+  public ArrayList<Expedition> getExpeditions()
+  {
+    return expeditions;
+  }
+
+  public ArrayList<Project> getProjects()
+  {
+    return projects;
+  }
+
+  // Projects at 'c' that haven't finished
+  public ArrayList<Project> getActiveProjects(Coordinate c)
+  {
+    ArrayList<Project> out = new ArrayList<Project>();
+    for (Project p : projects)
+    {
+      if (p.isActive() && p.getHome().x == c.x && p.getHome().y == c.y) out.add(p);
+    }
+    return out;
+  }
+
+  // Adults at 't' who could go on an expedition: everyone not already in
+  //  training for something else
+  public static int expeditionAdults(Tile t)
+  {
+    int n = 0;
+    for (Occupation o : Occupation.values())
+    {
+      n += t.getAvailable(o) + t.getReserved(o);
+    }
+    return n;
+  }
+
+  // Event: the settlement at 'home' starts preparing an expedition of
+  //  'scouts', 'guards' and 'settlers' with 'supply_weeks' of food. The
+  //  planner gathers, makes and trains what it needs (see Project). If
+  //  'auto_launch' it leaves as soon as it's ready; otherwise it waits for
+  //  Project.launch().
+  public Project orderExpedition(Coordinate home, int scouts, int guards, int settlers, int supply_weeks,
+                                 boolean auto_launch)
+  {
+    return orderExpedition(home, scouts, guards, settlers, supply_weeks, auto_launch, null);
+  }
+
+  // As above, for an expedition that founds a settlement producing 'goal'
+  //  (e.g. STONE) within trading range of home (null: an ordinary village)
+  public Project orderExpedition(Coordinate home, int scouts, int guards, int settlers, int supply_weeks,
+                                 boolean auto_launch, Resource goal)
+  {
+    Tile tile = getTile(home);
+    if (tile == null || tile.getPopulation().getPopulation() == 0)
+    {
+      logEvent("Can't order an expedition from " + home + ": nobody lives there");
+      return null;
+    }
+    if (scouts < 1)
+    {
+      logEvent("Can't order an expedition from " + home + ": it needs at least one scout to lead it");
+      return null;
+    }
+    home = getCoordinate(home.x, home.y);
+    // The village has to be able to supply everyone: scouts and guards are
+    //  trained from its adults, and settlers are its farmers, laborers and
+    //  peasants. An order it can never fill would wait forever.
+    int adults = expeditionAdults(tile);
+    int eligible = 0;
+    for (Occupation o : new Occupation[] { Occupation.FARMER, Occupation.LABORER, Occupation.PEASANT })
+    {
+      eligible += tile.getAvailable(o) + tile.getReserved(o);
+    }
+    if (scouts + guards + settlers > adults)
+    {
+      logEvent(String.format("Can't order an expedition of %d people from %s: only %d adults there can go",
+        scouts + guards + settlers, home, adults));
+      return null;
+    }
+    if (settlers > eligible)
+    {
+      logEvent(String.format("Can't order %d settlers from %s: only %d farmers, laborers and peasants there",
+        settlers, home, eligible));
+      return null;
+    }
+    // Settlers bring their families: the village's share of children per adult
+    Population pop = tile.getPopulation();
+    int children = (int)Math.round((double)settlers * pop.getChildCount() / Math.max(1, pop.getAdultCount()));
+    Project p = new Project(projects.size() + 1, home, scouts, guards, settlers, children, supply_weeks, auto_launch,
+      goal);
+    projects.add(p);
+    logEvent(String.format("%s ordered at %s: an expedition of %d scouts, %d guards and %d settlers (with %d "
+      + "children) with %d weeks of food%s. Needs %s. %s", p.getName(), home, scouts, guards, settlers, children,
+      supply_weeks, goal != null ? ", to find land that produces " + goal : "",
+      p.getKit(), auto_launch ? "It will leave as soon as it's ready." : "It will wait for the order to launch."));
+    return p;
+  }
+
+  // Send the expedition 'p' has prepared: its scouts, guards and settlers
+  //  leave with the kit it gathered. Called by Project.launch().
+  public Expedition launchOutfittedExpedition(Project p)
+  {
+    Coordinate home = p.getHome();
+    Tile tile = getTile(home);
+    Population pop = tile.getPopulation();
+    Population members = new Population();
+    pullOccupation(pop, members, Occupation.SCOUT, p.scouts);
+    pullOccupation(pop, members, Occupation.GUARD, p.guards);
+    int left = p.settlers;
+    for (Occupation o : new Occupation[] { Occupation.FARMER, Occupation.LABORER, Occupation.PEASANT })
+    {
+      left -= pullOccupation(pop, members, o, left);
+    }
+    // Their families come too
+    int children = pop.transferChildren(members, p.children);
+    int bread = p.takeFromStore(Resource.BREAD, p.getKit().getOrDefault(Resource.BREAD, 0));
+    Map<Resource, Integer> cargo = new EnumMap<Resource, Integer>(Resource.class);
+    for (Resource r : new Resource[] { Resource.TOOLS, Resource.WEAPONS })
+    {
+      int n = p.takeFromStore(r, p.getKit().getOrDefault(r, 0));
+      if (n > 0) cargo.put(r, n);
+    }
+    Expedition e = new Expedition(expeditions.size() + 1, home, members, bread, cargo);
+    e.setGoal(p.getGoal());
+    expeditions.add(e);
+    logEvent(String.format("Expedition #%d left %s (%s): %d scouts, %d guards, %d settlers, %d children, %d bread, %s",
+      e.getId(), home, p.getName(), members.queryNumOfOccupation(Occupation.SCOUT),
+      members.queryNumOfOccupation(Occupation.GUARD),
+      members.getAdultCount() - members.queryNumOfOccupation(Occupation.SCOUT)
+        - members.queryNumOfOccupation(Occupation.GUARD), children, bread, cargo));
+    return e;
+  }
+
+  public ArrayList<String> getEventLog()
+  {
+    return event_log;
+  }
+
+  // ---------------------------------------------------------------------
+  // Infrastructure: building, upkeep, and population caps (Infrastructure)
+  // ---------------------------------------------------------------------
+
+  // Smallest number of adults who'll take on building a level
+  public static final int MIN_BUILDERS = 5;
+  // Fewest people who move out together when a Tile is over its cap
+  public static final int MIN_EMIGRANTS = 8;
+  // Over its cap, a Tile is brought down to this share of it
+  public static final double OVERFLOW_TARGET = 0.9;
+  // Weeks between moves out of the same Tile
+  public static final int OVERFLOW_COOLDOWN_WEEKS = 13;
+  // Raw materials one upkeep worker can gather from the land in a week
+  public static final int UPKEEP_GATHER_PER_WORKER = 2;
+  // What emigrants take along: their share of these
+  private static final Resource[] EMIGRANT_GOODS = {
+    Resource.BREAD, Resource.MEAT, Resource.WHEAT, Resource.TOOLS, Resource.WEAPONS,
+    Resource.LOGS, Resource.STONE, Resource.LUMBER, Resource.CP };
+  private final Map<Coordinate, Long> last_overflow = new HashMap<Coordinate, Long>();
+
+  // Weeks of food a settlement tile tries to keep; below SHARE_WANT_WEEKS
+  //  it gets bread from side neighbours holding more than SHARE_KEEP_WEEKS
+  public static final int SHARE_WANT_WEEKS = 4;
+  public static final int SHARE_KEEP_WEEKS = 3;
+  // Pairs of tiles already announced as sharing food
+  private final Set<String> sharing_announced = new HashSet<String>();
+
+  // Settlement tiles side by side act as one settlement for food (the
+  //  central planner): a tile short of food gets BREAD from its side
+  //  neighbours' spare stock. Lets a hamlet that has just split off live
+  //  while it clears its fields.
+  public void shareFood()
+  {
+    for (Coordinate c : settlements)
+    {
+      Tile t = getTile(c);
+      int need = t.getPopulation().getBreadNeededPerWeek();
+      int want = need * SHARE_WANT_WEEKS - Food.total(t);
+      if (need == 0 || want <= 0) continue;
+      for (Coordinate n : Infrastructure.ringNeighbours(this, c))
+      {
+        if (want <= 0) break;
+        if (!isSettlement(n)) continue;
+        Tile nt = getTile(n);
+        int spare = nt.getResourceQuantity(Resource.BREAD) - nt.getPopulation().getBreadNeededPerWeek() * SHARE_KEEP_WEEKS;
+        int send = Math.min(want, spare);
+        if (send <= 0) continue;
+        nt.extractResource(Resource.BREAD, send);
+        t.addResource(Resource.BREAD, send);
+        want -= send;
+        if (sharing_announced.add(n + ">" + c))
+        {
+          logEvent(n + " started sending bread to its neighbour " + c + " (it's short of food)");
+        }
+      }
+    }
+  }
+
+  // Settlements running short of food (under SHARE_WANT_WEEKS, after
+  //  neighbours have shared) buy BREAD, paying with goods they can spare
+  public void postFoodOrders()
+  {
+    for (Coordinate c : settlements)
+    {
+      Tile t = getTile(c);
+      int need = t.getPopulation().getBreadNeededPerWeek();
+      int want = need * Trade.FOOD_KEEP_WEEKS - Food.total(t);
+      if (need > 0 && Food.total(t) < need * SHARE_WANT_WEEKS && want > 0)
+      {
+        trade.post(c, Resource.BREAD, want);
+      }
+    }
+  }
+
+  // Weeks an order must go unfilled, with nobody in range producing it,
+  //  before a settlement sends an expedition to find the resource
+  public static final int RESOURCE_SEARCH_WEEKS = 8;
+  // Adults a settlement needs to spare an expedition for it
+  public static final int MIN_ADULTS_FOR_COLONY = 40;
+  // A resource expedition: 1 scout, 2 guards, 8 settlers, 12 weeks of food
+  public static final int[] COLONY_PARTY = { 1, 2, 8, 12 };
+  // Raw materials worth sending an expedition for
+  public static final Resource[] COLONY_RESOURCES = { Resource.STONE, Resource.LOGS, Resource.METAL };
+  // Years to wait before trying again after a resource expedition failed
+  //  (lost, or settled somewhere that doesn't produce it)
+  public static final int COLONY_RETRY_YEARS = 5;
+  // Settlement > resource: tick of the last resource expedition sent, and
+  //  shortfalls already reported as hopeless (no such land within reach)
+  private final Map<String, Long> colony_sent = new HashMap<String, Long>();
+  private final Set<String> colony_hopeless = new HashSet<String>();
+
+  // A settlement that has used up a raw material around it, can't harvest
+  //  it on its own land, and can't buy it from anyone in range sends an
+  //  expedition to find land that produces it (see SiteScore goal). The
+  //  new settlement works that land and trades what it makes for food.
+  public void resourceExpeditions()
+  {
+    keepTradeJobsStaffed();
+    for (Coordinate c : new ArrayList<Coordinate>(settlements))
+    {
+      // First choice: a trading partner whose land can produce it starts to
+      //  (cheaper than founding somewhere new)
+      for (Resource r : COLONY_RESOURCES)
+      {
+        if (trade.getUnmetWeeks(c, r) >= RESOURCE_SEARCH_WEEKS && !Trade.producedNearby(this, c, r))
+        {
+          commission(c, r);
+        }
+      }
+    }
+    for (Coordinate c : new ArrayList<Coordinate>(settlements))
+    {
+      Tile t = getTile(c);
+      if (!t.getAutoExpeditions()) continue;
+      if (t.getPopulation().getAdultCount() < MIN_ADULTS_FOR_COLONY) continue;
+      if (!Project.wellFed(t)) continue;
+      boolean busy = false;
+      for (Project p : getActiveProjects(c))
+      {
+        if (p.getKind() == Project.Kind.EXPEDITION) busy = true;
+      }
+      if (busy) continue;
+      for (Resource r : COLONY_RESOURCES)
+      {
+        if (trade.getUnmetWeeks(c, r) < RESOURCE_SEARCH_WEEKS) continue;
+        if (Trade.producedNearby(this, c, r)) continue;
+        String key = c + ">" + r;
+        // Sent one recently (it may still be travelling, or its quarry
+        //  still be getting going)
+        Long sent = colony_sent.get(key);
+        if (sent != null && Sim.getTick() - sent < COLONY_RETRY_YEARS * Sim.WEEKS_PER_YEAR) continue;
+        // Nowhere within trading range produces it: say so once, don't send
+        if (Expedition.nearestGoalSite(this, c, c, r) == null)
+        {
+          if (colony_hopeless.add(key))
+          {
+            logEvent(String.format("%s has used up the %s around it, but no land within %.0f tiles can produce it "
+              + "(it needs to be bought from further away, which trade can't do yet)", c, r, Trade.TRADE_RANGE));
+          }
+          continue;
+        }
+        colony_sent.put(key, Sim.getTick());
+        logEvent(String.format("%s has used up the %s around it, can't produce it on its own land, and nobody "
+          + "nearby sells any: sending an expedition to find land that does", c, r));
+        orderExpedition(c, COLONY_PARTY[0], COLONY_PARTY[1], COLONY_PARTY[2], COLONY_PARTY[3], true, r);
+        break;
+      }
+    }
+  }
+
+  // Workers a commissioned settlement puts on the job
+  public static final int COMMISSIONED_WORKERS = Project.HARVESTERS_WANTED;
+  // Who learns a commissioned job, in order: spare hands, then hunters and
+  //  farmers (the trade brings in food), then the village's own specialty
+  private static final Occupation[] COMMISSION_SOURCES = {
+    Occupation.LABORER, Occupation.PEASANT, Occupation.HIRELING, Occupation.ADVENTURER,
+    Occupation.HUNTER, Occupation.FARMER };
+
+  // 'buyer' can't get 'r': find the nearest settlement in trading range on
+  //  land that can produce it and have it train workers to. Returns whether
+  //  one was found (or already is producing it).
+  public boolean commission(Coordinate buyer, Resource r)
+  {
+    List<Coordinate> partners = new ArrayList<Coordinate>();
+    for (Coordinate s : settlements)
+    {
+      if (s != buyer && s.distance(buyer) <= Trade.TRADE_RANGE && Project.harvesterFor(getTile(s), r) != null)
+      {
+        partners.add(s);
+      }
+    }
+    partners.sort((a, b) -> Double.compare(a.distance(buyer), b.distance(buyer)));
+    for (Coordinate s : partners)
+    {
+      Tile t = getTile(s);
+      Occupation job = Project.harvesterFor(t, r);
+      int have = t.getAvailable(job) + t.getInTraining(job, null);
+      if (have > 0) return true;
+      int started = trainForTrade(t, job, COMMISSIONED_WORKERS);
+      if (started > 0)
+      {
+        t.addTradeJob(job);
+        logEvent(String.format("%s can't get %s and nobody nearby produces it, so %s (on %s land) is training %d "
+          + "%ss to produce it for trade", buyer, r, s, t.getTileType().name().toLowerCase(), started, job));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Start training up to 'n' workers at 't' as 'job' for trade, from
+  //  COMMISSION_SOURCES then the village's specialty (keeping at least one
+  //  of those). Returns how many started.
+  private int trainForTrade(Tile t, Occupation job, int n)
+  {
+    List<Occupation> sources = new ArrayList<Occupation>(Arrays.asList(COMMISSION_SOURCES));
+    if (t.getSpecialty() != null && t.getSpecialty() != job) sources.add(t.getSpecialty());
+    int started = 0;
+    for (Occupation src : sources)
+    {
+      if (started >= n) break;
+      int free = t.getAvailable(src);
+      if (src == Occupation.LABORER) free -= t.getLaborersOnFood();
+      if (src == t.getSpecialty()) free -= 1;
+      if (free <= 0) continue;
+      List<Occupation> path = Training.path(src, job);
+      if (path == null || path.isEmpty()) continue;
+      started += t.startTraining("Trade", src, path, Math.min(n - started, free));
+    }
+    return started;
+  }
+
+  // Keep trade jobs staffed: a commissioned job always has someone at it,
+  //  and a village's specialty has enough workers that what they make buys
+  //  the bread everyone eats (with FOOD_SURPLUS to spare). Without that, a
+  //  lumber camp whose lumberjacks grew old lived off hunters on land with
+  //  no game left, until it starved.
+  private void keepTradeJobsStaffed()
+  {
+    for (Coordinate c : settlements)
+    {
+      Tile t = getTile(c);
+      int adults = t.getPopulation().getAdultCount();
+      for (Occupation job : t.getTradeJobs())
+      {
+        int want = 1;
+        double per_worker = t.tradeValuePerWorker(job);
+        if (job == t.getSpecialty() && per_worker > 0.0)
+        {
+          double food = t.getPopulation().getBreadNeededPerWeek() * (1.0 + Tile.FOOD_SURPLUS);
+          want = Math.max(1, (int)Math.ceil(food / per_worker));
+        }
+        want = Math.min(want, adults - 1);
+        int have = t.getAvailable(job) + t.getInTraining(job, null);
+        if (have < want)
+        {
+          trainForTrade(t, job, want - have);
+        }
+      }
+    }
+  }
+
+  // The active construction project at 'c', if any
+  public Project getConstruction(Coordinate c)
+  {
+    for (Project p : getActiveProjects(c))
+    {
+      if (p.getKind() == Project.Kind.INFRASTRUCTURE) return p;
+    }
+    return null;
+  }
+
+  // Start building the Tile at 'c' up a level, if it may: it builds on its
+  //  own, has enough people, isn't at the top, nothing is underway, and the
+  //  ring rule allows it
+  public Project startConstruction(Coordinate c)
+  {
+    Tile t = getTile(c);
+    if (t == null || !t.getAutoUpgrade()) return null;
+    int next = t.getInfrastructureLevel() + 1;
+    if (next > Infrastructure.MAX_LEVEL) return null;
+    if (t.getPopulation().getAdultCount() < MIN_BUILDERS) return null;
+    if (getConstruction(c) != null) return null;
+    if (!Infrastructure.ringAllows(this, c, next)) return null;
+    c = getCoordinate(c.x, c.y);
+    Project p = new Project(projects.size() + 1, c, next);
+    projects.add(p);
+    logEvent(String.format("%s started at %s: build up to infrastructure %d. Needs %s and %d worker-weeks.",
+      p.getName(), c, next, p.getKit(), p.getLaborNeeded()));
+    return p;
+  }
+
+  // Pick up raw material 'r' lying on the 5x5 area around 'home' (not other
+  //  settlements), up to 'max', into the stock at 'home'
+  public int gatherAround(Coordinate home, Resource r, int max)
+  {
+    int got = 0;
+    for (int ring = 1; ring <= SiteScore.RADIUS && got < max; ring++)
+    {
+      for (int dx = -ring; dx <= ring && got < max; dx++)
+      {
+        for (int dy = -ring; dy <= ring && got < max; dy++)
+        {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) != ring) continue;
+          Coordinate c = getCoordinate(home.x + dx, home.y + dy);
+          if (c == null || isSettlement(c)) continue;
+          got += getTile(c).extractResource(r, max - got);
+        }
+      }
+    }
+    if (got > 0) getTile(home).addResource(r, got);
+    return got;
+  }
+
+  // One week of upkeep at 'c' (Infrastructure.upkeepLaborPerWeek and
+  //  upkeepPerYear). Workers are set aside for next week; when materials
+  //  run short they gather raw ones from the land around. What can't be
+  //  paid adds to disrepair, and DISREPAIR_WEEKS of it costs a level.
+  public void payUpkeep(Coordinate c)
+  {
+    Tile t = getTile(c);
+    int level = t.getInfrastructureLevel();
+    t.releaseReserved("Upkeep");
+    if (level <= 0)
+    {
+      t.setDisrepair(0.0);
+      return;
+    }
+    int want = Sim.roundStochastic(Infrastructure.upkeepLaborPerWeek(level));
+    // Upkeep comes first, so food workers pitch in if need be
+    int workers = want > 0 ? t.reserveWorkers("Upkeep", want, true) : 0;
+    double unpaid = want > 0 ? (double)(want - workers) / want : 0.0;
+
+    Map<Resource, Double> owed = t.getUpkeepOwed();
+    int gather = workers * UPKEEP_GATHER_PER_WORKER;
+    boolean behind = false;
+    for (Map.Entry<Resource, Integer> u : Infrastructure.upkeepPerYear(level).entrySet())
+    {
+      Resource r = u.getKey();
+      double due = owed.getOrDefault(r, 0.0) + Sim.perTick(u.getValue());
+      int whole = (int)Math.floor(due);
+      if (whole > t.getResourceQuantity(r) && !Recipe.isCrafted(r) && gather > 0)
+      {
+        gather -= gatherAround(c, r, Math.min(gather, whole - t.getResourceQuantity(r)));
+      }
+      int paid = t.extractResource(r, whole);
+      due -= paid;
+      owed.put(r, due);
+      // Running short: buy half a year's worth, and if this land can be
+      //  worked for it, train someone to (e.g. a miner on hills)
+      if (due >= 1.0 || t.getResourceQuantity(r) < u.getValue() / 2)
+      {
+        trade.post(c, r, (int)Math.ceil(due) + u.getValue() / 2 - t.getResourceQuantity(r));
+        Occupation job = Project.harvesterFor(t, r);
+        if (job != null && t.getAvailable(job) + t.getInTraining(job, null) == 0)
+        {
+          Project.trainWorkers(t, "Upkeep", job, 1);
+        }
+      }
+      // More than half a year behind on a material
+      if (due > u.getValue() * 0.5) behind = true;
+    }
+    if (behind) unpaid = 1.0;
+    t.setDisrepair(unpaid > 0.0 ? t.getDisrepair() + unpaid : t.getDisrepair() - 0.25);
+    if (t.getDisrepair() >= Infrastructure.DISREPAIR_WEEKS)
+    {
+      t.setInfrastructureLevel(level - 1);
+      t.setDisrepair(0.0);
+      owed.clear();
+      logEvent(c + " fell into disrepair: infrastructure dropped to " + (level - 1)
+        + (behind ? " (upkeep materials ran out)" : " (nobody to keep it up)"));
+    }
+  }
+
+  // Keep a year of the crafted upkeep materials at 'c' in stock by ordering
+  //  them from makers here, training a maker if there's none. Nothing else
+  //  makes TOOLS (they have no default recipe), so level 4's 10 TOOLS a year
+  //  went unpaid and the level fell every year or so.
+  public void orderUpkeepCrafting(Coordinate c)
+  {
+    Tile t = getTile(c);
+    int level = t.getInfrastructureLevel();
+    if (level <= 0) return;
+    for (Map.Entry<Resource, Integer> u : Infrastructure.upkeepPerYear(level).entrySet())
+    {
+      Resource r = u.getKey();
+      if (!Recipe.isCrafted(r)) continue;
+      int ordered = 0;
+      for (Map.Entry<Recipe, Integer> o : t.getProductionOrders().entrySet())
+      {
+        if (o.getKey().product == r) ordered += Math.max(0, o.getValue());
+      }
+      int owed = (int)Math.ceil(t.getUpkeepOwed().getOrDefault(r, 0.0));
+      int short_by = u.getValue() + owed - t.getResourceQuantity(r) - ordered;
+      if (short_by <= 0) continue;
+      // A recipe whose maker is here, else one whose inputs are here
+      Recipe choice = null;
+      for (Recipe recipe : Recipe.forProduct(r))
+      {
+        boolean maker = t.getAvailable(recipe.maker) + t.getInTraining(recipe.maker, null) > 0;
+        boolean inputs = true;
+        for (Map.Entry<Resource, Double> in : recipe.inputs.entrySet())
+        {
+          if (t.getResourceQuantity(in.getKey()) < in.getValue() * short_by) inputs = false;
+        }
+        int score = (maker ? 2 : 0) + (inputs ? 1 : 0);
+        int best = choice == null ? -1
+          : (t.getAvailable(choice.maker) + t.getInTraining(choice.maker, null) > 0 ? 2 : 0);
+        if (choice == null || score > best) choice = recipe;
+      }
+      if (choice == null) continue;
+      t.addProductionOrder(choice, short_by);
+      // Inputs the village doesn't have are bought
+      for (Map.Entry<Resource, Double> in : choice.inputs.entrySet())
+      {
+        int need = (int)Math.ceil(in.getValue() * short_by) - t.getResourceQuantity(in.getKey());
+        if (need > 0 && Trade.tradable(in.getKey())) trade.post(c, in.getKey(), need);
+      }
+      if (t.getAvailable(choice.maker) + t.getInTraining(choice.maker, null) == 0)
+      {
+        Project.trainWorkers(t, "Upkeep", choice.maker, 1);
+      }
+    }
+  }
+
+  // People over the cap for the infrastructure level at 'c' move out to a
+  //  random side neighbour (on land, with room), taking their share of the
+  //  stores. An empty neighbour becomes a new settlement.
+  public void overflow(Coordinate c)
+  {
+    Tile t = getTile(c);
+    Population pop = t.getPopulation();
+    int total = pop.getPopulation();
+    int cap = Infrastructure.popCap(t.getInfrastructureLevel());
+    if (total <= cap) return;
+    Long last = last_overflow.get(c);
+    if (last != null && Sim.getTick() - last < OVERFLOW_COOLDOWN_WEEKS) return;
+    int moving = Math.max(MIN_EMIGRANTS, total - (int)Math.floor(cap * OVERFLOW_TARGET));
+    moving = Math.min(moving, total / 2);
+    if (moving <= 0) return;
+
+    // Somewhere to go: a side neighbour with room for them. Sides holding
+    //  back this Tile's next level (Infrastructure.ringBlockers) are tried
+    //  first, in random order, then the rest: people settle where the
+    //  village most needs to grow.
+    List<Coordinate> options = Infrastructure.ringNeighbours(this, c);
+    Collections.shuffle(options, Sim.rng);
+    final List<Coordinate> blocking = Infrastructure.ringBlockers(this, c, t.getInfrastructureLevel() + 1);
+    options.sort((a, b) -> Boolean.compare(!blocking.contains(a), !blocking.contains(b)));
+    // If none has room for them all, as many go as the roomiest one takes
+    //  (the rest follow once the cooldown is over)
+    Coordinate dest = null;
+    int most_room = 0;
+    Coordinate roomiest = null;
+    for (Coordinate n : options)
+    {
+      Tile nt = getTile(n);
+      int room = Infrastructure.popCap(nt.getInfrastructureLevel()) - nt.getPopulation().getPopulation();
+      if (room >= moving)
+      {
+        dest = n;
+        break;
+      }
+      if (room > most_room)
+      {
+        most_room = room;
+        roomiest = n;
+      }
+    }
+    if (dest == null)
+    {
+      if (roomiest == null || most_room < MIN_EMIGRANTS) return;
+      dest = roomiest;
+      moving = most_room;
+    }
+
+    // Children in proportion; adults from each job in proportion, not
+    //  counting anyone in training or set aside
+    int kids = Math.min(pop.getChildCount(), (int)Math.round((double)moving * pop.getChildCount() / total));
+    int adults = moving - kids;
+    Map<Occupation, Integer> free = new EnumMap<Occupation, Integer>(Occupation.class);
+    int free_adults = 0;
+    for (Occupation o : Occupation.values())
+    {
+      int n = t.getAvailable(o);
+      if (n > 0)
+      {
+        free.put(o, n);
+        free_adults += n;
+      }
+    }
+    if (free_adults == 0) return;
+    last_overflow.put(c, Sim.getTick());
+    Population movers = new Population();
+    int moved_adults = 0;
+    for (Map.Entry<Occupation, Integer> f : free.entrySet())
+    {
+      int n = (int)Math.round((double)adults * f.getValue() / free_adults);
+      n = Math.min(n, adults - moved_adults);
+      if (n > 0) moved_adults += pop.transferOccupation(movers, f.getKey(), n);
+    }
+    int moved_kids = pop.transferChildren(movers, kids);
+
+    // Their share of the stores
+    double share = (double)(moved_adults + moved_kids) / total;
+    Tile dt = getTile(dest);
+    Map<Resource, Integer> taken = new EnumMap<Resource, Integer>(Resource.class);
+    for (Resource r : EMIGRANT_GOODS)
+    {
+      int n = t.extractResource(r, (int)Math.floor(t.getResourceQuantity(r) * share));
+      if (n > 0)
+      {
+        dt.addResource(r, n);
+        taken.put(r, n);
+      }
+    }
+    dt.getPopulation().absorbPopulation(movers);
+    boolean is_new = !isSettlement(dest);
+    if (is_new)
+    {
+      addSettlement(dest);
+      dt.setAutoUpgrade(true);
+    }
+    logEvent(String.format("%s is over its population cap of %d (infrastructure %d): %d people (%d adults, "
+      + "%d children) moved to %s%s, taking %s", c, cap, t.getInfrastructureLevel(), moved_adults + moved_kids,
+      moved_adults, moved_kids, dest, is_new ? " and started a new settlement" : "", taken));
+  }
+
+  // Record a notable event with the current date
+  public void logEvent(String message)
+  {
+    String line = Sim.getDateString() + ": " + message;
+    event_log.add(line);
+    System.out.println("EVENT - " + line);
+  }
+
+  // Whether a traveller on foot can enter the tile
+  public boolean isWalkable(int x, int y)
+  {
+    Tile t = getTile(x, y);
+    return t != null && t.getTileType() != Tile.TileType.SEA;
+  }
+
+  // HUNTERs at 'home' catch MEAT from the wild game on the land around it
+  //  (the 5x5 area, SiteScore.RADIUS). Each hunter catches
+  //  Tile.HUNT_RATE_PER_WEEK times the share of the area's game that's left,
+  //  so hunting thins out as the animals are taken. Game is taken from each
+  //  tile in proportion to what it has. Also records how much one more hunter
+  //  would catch, for deciding who to retrain (Tile.retrainForFood).
+  public void hunt(Coordinate home)
+  {
+    Tile t = getTile(home);
+    if (t == null) return;
+    ArrayList<Tile> area = new ArrayList<Tile>();
+    double game = 0.0;
+    double capacity = 0.0;
+    for (int dx = -SiteScore.RADIUS; dx <= SiteScore.RADIUS; dx++)
+    {
+      for (int dy = -SiteScore.RADIUS; dy <= SiteScore.RADIUS; dy++)
+      {
+        Tile a = getTile(home.x + dx, home.y + dy);
+        if (a == null || a.getGameCapacity() == 0) continue;
+        area.add(a);
+        game += a.getGame();
+        capacity += a.getGameCapacity();
+      }
+    }
+    double per_hunter = capacity > 0 ? Tile.HUNT_RATE_PER_WEEK * game / capacity : 0.0;
+    t.setHuntYield(per_hunter);
+    int hunters = t.getAvailable(Occupation.HUNTER);
+    if (hunters <= 0 || game <= 0.0) return;
+    double want = Math.min(game, hunters * per_hunter);
+    double caught = 0.0;
+    for (Tile a : area)
+    {
+      caught += a.takeGame(want * a.getGame() / game);
+    }
+    t.addProduced(Occupation.HUNTER, Resource.MEAT, Sim.roundStochastic(caught));
+  }
+
+  // Distance (in tiles) inside which a settlement makes the land safer
+  public static final double SAFE_RADIUS = 2.0;
+  // Distance at which the land is fully wild
+  public static final double WILD_RADIUS = 8.0;
+  // Hazard near a settlement, as a fraction of the wild hazard
+  public static final double SETTLED_HAZARD_FACTOR = 0.25;
+
+  // Chance that a traveller dies entering the tile at 'c'.
+  //  = terrain hazard
+  //  x wildness: SETTLED_HAZARD_FACTOR within SAFE_RADIUS of a settlement,
+  //    rising to 1.0 at WILD_RADIUS and beyond
+  //  / (1 + log10(road use)): well-travelled routes are safer
+  public double getHazard(Coordinate c)
+  {
+    Tile t = getTile(c);
+    if (t == null || t.getTileType() == Tile.TileType.SEA)
+    {
+      return 0.0;
+    }
+    double nearest = Double.MAX_VALUE;
+    for (Coordinate s : settlements)
+    {
+      nearest = Math.min(nearest, c.distance(s));
+    }
+    double ramp = (nearest - SAFE_RADIUS) / (WILD_RADIUS - SAFE_RADIUS);
+    double wildness = SETTLED_HAZARD_FACTOR + (1.0 - SETTLED_HAZARD_FACTOR) * Math.max(0.0, Math.min(1.0, ramp));
+    double road = 1.0 + Math.log10(Math.max(1.0, t.getRoadUse()));
+    return Tile.terrain_hazard.get(t.getTileType()) * wildness / road;
+  }
+
+  // How many minutes of travel a 1% chance of death is "worth" when
+  //  choosing a route. Higher values make travellers take longer, safer
+  //  routes.
+  public static final double RISK_MINUTES_PER_PERCENT = 120.0;
+
+  // Find the best route on foot from 'start' to 'end', trading off travel
+  //  time against danger: each step costs the tile's travel time plus
+  //  RISK_MINUTES_PER_PERCENT for each 1% chance of dying there. Moves in all
+  //  8 directions (diagonals cost more) and never enters the sea.
+  // Returns the tiles to walk through, not including 'start', ending with
+  //  'end'. Empty if already there, null if 'end' can't be reached.
+  public ArrayList<Coordinate> findSafestPath(Coordinate start, Coordinate end)
+  {
+    if (getTile(start) == null || !isWalkable(end.x, end.y))
+    {
+      return null;
+    }
+    ArrayList<Coordinate> path = new ArrayList<Coordinate>();
+    if (start.x == end.x && start.y == end.y)
+    {
+      return path;
+    }
+    double[][] cost = new double[width][height];
+    int[][] prev = new int[width][height];
+    for (double[] row : cost) Arrays.fill(row, Double.MAX_VALUE);
+    for (int[] row : prev) Arrays.fill(row, -1);
+    // Entries are { cost, x, y }
+    PriorityQueue<double[]> queue = new PriorityQueue<double[]>((a, b) -> Double.compare(a[0], b[0]));
+    cost[start.x][start.y] = 0.0;
+    queue.add(new double[] { 0.0, start.x, start.y });
+    while (!queue.isEmpty())
+    {
+      double[] node = queue.poll();
+      int x = (int)node[1];
+      int y = (int)node[2];
+      if (node[0] > cost[x][y]) continue;
+      if (x == end.x && y == end.y) break;
+      for (int dx = -1; dx <= 1; dx++)
+      {
+        for (int dy = -1; dy <= 1; dy++)
+        {
+          if (dx == 0 && dy == 0) continue;
+          int nx = x + dx;
+          int ny = y + dy;
+          if (!isWalkable(nx, ny)) continue;
+          double step = getTile(nx, ny).getTravelTime() + 100.0 * RISK_MINUTES_PER_PERCENT * getHazard(coordinates[nx][ny]);
+          if (dx != 0 && dy != 0) step *= hypotenuse;
+          double next = cost[x][y] + step;
+          if (next < cost[nx][ny])
+          {
+            cost[nx][ny] = next;
+            prev[nx][ny] = x * height + y;
+            queue.add(new double[] { next, nx, ny });
+          }
+        }
+      }
+    }
+    if (cost[end.x][end.y] == Double.MAX_VALUE)
+    {
+      return null;
+    }
+    int x = end.x;
+    int y = end.y;
+    while (!(x == start.x && y == start.y))
+    {
+      path.add(0, coordinates[x][y]);
+      int p = prev[x][y];
+      x = p / height;
+      y = p % height;
+    }
+    return path;
+  }
+
+  // Event: send an expedition out from the settlement at 'home' to look for
+  //  a place to found a new settlement.
+  // 'adventurers' lead it; 'settlers' (FARMERs, then LABORERs, then
+  //  PEASANTs) go along to start the new settlement. They take enough BREAD
+  //  for 'supply_weeks' weeks (7 a week each), or as much as 'home' has.
+  // Returns the Expedition, or null (and logs why) if it couldn't leave.
+  // NOTE - Refuses to leave with less than one week of BREAD for the group;
+  //  they would starve on the road.
+  public Expedition launchExpedition(Coordinate home, int adventurers, int settlers, int supply_weeks)
+  {
+    Tile tile = getTile(home);
+    if (tile == null)
+    {
+      logEvent("No tile at " + home + " to send an expedition from");
+      return null;
+    }
+    home = getCoordinate(home.x, home.y);
+    Population pop = tile.getPopulation();
+    if (pop.queryNumOfOccupation(Occupation.ADVENTURER) < 1 || adventurers < 1)
+    {
+      logEvent("No adventurers at " + home + " to lead an expedition");
+      return null;
+    }
+    // Check there's food for the trip before anyone leaves
+    int group = Math.min(adventurers, pop.queryNumOfOccupation(Occupation.ADVENTURER))
+      + Math.min(Math.max(0, settlers), pop.queryNumOfOccupation(Occupation.FARMER)
+        + pop.queryNumOfOccupation(Occupation.LABORER) + pop.queryNumOfOccupation(Occupation.PEASANT));
+    int one_week = group * Population.BREAD_PER_WEEK;
+    if (tile.getResourceQuantity(Resource.BREAD) < one_week)
+    {
+      logEvent(String.format("Expedition from %s can't leave: %d people need at least %d bread for a week, "
+        + "only %d here", home, group, one_week, tile.getResourceQuantity(Resource.BREAD)));
+      return null;
+    }
+    Population members = new Population();
+    pullOccupation(pop, members, Occupation.ADVENTURER, adventurers);
+    int left = settlers;
+    for (Occupation o : new Occupation[] { Occupation.FARMER, Occupation.LABORER, Occupation.PEASANT })
+    {
+      left -= pullOccupation(pop, members, o, left);
+    }
+    int people = members.getPopulation();
+    int bread = tile.extractResource(Resource.BREAD, people * Population.BREAD_PER_WEEK * Math.max(0, supply_weeks));
+    Expedition e = new Expedition(expeditions.size() + 1, home, members, bread);
+    expeditions.add(e);
+    logEvent(String.format("Expedition #%d left %s: %d adventurers, %d settlers, %d bread (%.1f weeks)",
+      e.getId(), home, members.queryNumOfOccupation(Occupation.ADVENTURER),
+      people - members.queryNumOfOccupation(Occupation.ADVENTURER), bread, bread / (double)Math.max(1, people * Population.BREAD_PER_WEEK)));
+    if (bread < people * Population.BREAD_PER_WEEK * supply_weeks)
+    {
+      logEvent("Expedition #" + e.getId() + " is short of supplies: " + home + " only had " + bread + " bread");
+    }
+    return e;
+  }
+
+  // Move up to 'n' creatures of Occupation 'o' from 'from' to 'to'.
+  //  Returns how many moved.
+  private static int pullOccupation(Population from, Population to, Occupation o, int n)
+  {
+    return from.transferOccupation(to, o, Math.max(0, n));
   }
   //   0  1  2  3...n
   // 0    N
@@ -122,6 +1209,14 @@ public class TileManager
   // Going South -> +1 height
   // Going West  -> -1 width
   // Going East  -> +1 width
+  // Loading a saved world: tiles don't save their neighbour links, so
+  //  link them up again
+  private void readObject(java.io.ObjectInputStream in) throws java.io.IOException, ClassNotFoundException
+  {
+    in.defaultReadObject();
+    map_neighbors();
+  }
+
   private void map_neighbors()
   {
     for (int i = 0; i < width; i++)
@@ -180,6 +1275,10 @@ public class TileManager
 
   private Boolean verifyCoordRange(Coordinate coordinate)
   {
+    if (coordinate == null)
+    {
+      return false;
+    }
     if ((coordinate.x > -1) && (coordinate.x < width) &&
         (coordinate.y > -1) && (coordinate.y < height))
     {
@@ -236,16 +1335,19 @@ public class TileManager
   }
   public void addState(State s, Coordinate c)
   {
-    Random rand = new Random();
+    Random rand = Sim.rng;
     // Assume 'c' is null here as well
     if (s == null)
     {
       s = new State((long)rand.nextInt() << 32 | rand.nextInt(), this, StateType.KINGDOM);
       c = new Coordinate(rand.nextInt(width), rand.nextInt(height));
+      int max_attempts = 10;
       while (getState(c) != null)
       {
+        if (max_attempts == 0) return;
         c.x = rand.nextInt(width);
         c.y = rand.nextInt(height);
+        max_attempts -= 1;
       }
       states.put(coordinates[c.x][c.y], s);
     }
@@ -438,8 +1540,10 @@ public class TileManager
     return output_cmds;
   }
 
-  private class CoordNode
+  private class CoordNode implements java.io.Serializable
   {
+    private static final long serialVersionUID = 1L;
+
     public int x;
     public int y;
     public Double value;
@@ -467,8 +1571,10 @@ public class TileManager
     }
   }
 
-  public class Path
+  public class Path implements java.io.Serializable
   {
+    private static final long serialVersionUID = 1L;
+
     private Coordinate start;
     private ArrayList<Direction> path;
 
@@ -615,7 +1721,7 @@ public class TileManager
     {
       @Override
       public int compare(CoordNode a, CoordNode b) {
-        return (int)(a.value - b.value);
+        return Double.compare(a.value, b.value);
       }
     });
 
@@ -771,8 +1877,16 @@ public class TileManager
 
   public void update()
   {
-    System.out.println("-------------------------------");
+    // Printed only if something happens this week (see Sim.HeaderedStream)
+    Sim.setWeekHeader("------------- " + Sim.getDateString() + " -------------");
+    // 0 - Hunters bring in this week's MEAT
+    for (Coordinate s : settlements)
+    {
+      hunt(s);
+    }
+
     // 1 - Update all Tiles as independent entities
+    max_population = 0;
     for (int i = 0; i < width; i++)
     {
       for (int j = 0; j < height; j++)
@@ -791,6 +1905,55 @@ public class TileManager
             State s = states.get(coord);
             map.get(coord).update(s.getPolicy());
           }
+          max_population = Math.max(map.get(coord).getPopulation().getPopulation(), max_population);
+        }
+      }
+    }
+    // 1.1 - Report starvation, and settlements that died out
+    for (int i = 0; i < width; i++)
+    {
+      for (int j = 0; j < height; j++)
+      {
+        Tile t = map.get(coordinates[i][j]);
+        if (t.getStarvedLastTick() > 0)
+        {
+          logEvent(String.format("%d starved to death at %s (%d left, %d bread)", t.getStarvedLastTick(),
+            coordinates[i][j], t.getPopulation().getPopulation(), t.getResourceQuantity(Resource.BREAD)));
+        }
+      }
+    }
+    for (Coordinate s : new ArrayList<Coordinate>(settlements))
+    {
+      if (map.get(s).getPopulation().getPopulation() == 0)
+      {
+        settlements.remove(s);
+        logEvent("The settlement at " + s + " has died out");
+      }
+    }
+    // 1.1.1 - At the end of each year, how each settlement's people fared
+    if (Sim.getWeekOfYear() == Sim.WEEKS_PER_YEAR - 1)
+    {
+      for (Coordinate s : settlements)
+      {
+        Population pop = map.get(s).getPopulation();
+        int[] counts = pop.getDemographics().drainCounts();
+        logEvent(String.format("%s year %d: %d born, %d died of age or sickness, %d came of age. Now %d adults "
+          + "and %d children", s, Sim.getYear(), counts[0], counts[1], counts[2], pop.getAdultCount(),
+          pop.getChildCount()));
+      }
+      for (String line : trade.drainYear())
+      {
+        logEvent(line);
+      }
+    }
+    // 1.2 - Events noted by tiles (training started/finished, ...)
+    for (int i = 0; i < width; i++)
+    {
+      for (int j = 0; j < height; j++)
+      {
+        for (String event : map.get(coordinates[i][j]).drainEvents())
+        {
+          logEvent(coordinates[i][j] + " " + event);
         }
       }
     }
@@ -813,13 +1976,58 @@ public class TileManager
     {
       super_orders = processOrderByPriority(i, super_orders);
     }
-    Random rand = new Random();
-    if (rand.nextInt(10) > 5)
-    {
-      System.out.println("Adding state");
-      addState(null, null);
-    }
+    // NOTE - Random State spawning removed while we focus on a single
+    //  autonomous region. Use addState(null, null) to spawn one manually.
     // 5 - Return un-processed orders to their respective origins
+
+    // 5.1 - Infrastructure: upkeep, people over a Tile's cap moving out,
+    //  and villages starting to build up a level
+    for (Coordinate c : new ArrayList<Coordinate>(settlements))
+    {
+      payUpkeep(c);
+    }
+    shareFood();
+    postFoodOrders();
+    for (Coordinate c : new ArrayList<Coordinate>(settlements))
+    {
+      overflow(c);
+    }
+    for (Coordinate c : new ArrayList<Coordinate>(settlements))
+    {
+      startConstruction(c);
+    }
+
+    // 6 - Projects plan next week's work: production orders, training,
+    //  gathering. Orders are rebuilt from scratch each week.
+    for (Project p : projects)
+    {
+      if (p.isActive()) getTile(p.getHome()).clearProductionOrders();
+    }
+    for (Project p : new ArrayList<Project>(projects))
+    {
+      p.update(this);
+    }
+    // Upkeep materials that have to be made (TOOLS, BRICK, ...) are ordered
+    //  after the projects, which rebuild their Tile's orders from scratch
+    for (Coordinate c : new ArrayList<Coordinate>(settlements))
+    {
+      orderUpkeepCrafting(c);
+    }
+
+    // 6.0.1 - Trade: orders posted this week (projects, upkeep, food) are
+    //  filled from settlements nearby; then settlements that have run out
+    //  of something nobody nearby sells send expeditions to find it
+    trade.step(this);
+    resourceExpeditions();
+
+    // 6.1 - Expeditions travel, scout, and found settlements
+    for (Expedition e : new ArrayList<Expedition>(expeditions))
+    {
+      e.update(this);
+    }
+
+    // 7 - One week has passed
+    Sim.advance();
   }
 
   // Just test stuff
@@ -873,7 +2081,7 @@ public class TileManager
     // Test shortest path algorithm
     System.out.println("===== BEGIN SHORTEST PATH TEST =====");
     int n_x_n = 50;
-    TileManager manager_2 = new TileManager(n_x_n, n_x_n, "shortest_path.png");
+    TileManager manager_2 = new TileManager(n_x_n, n_x_n, "bin/maps/shortest_path.png");
     // The construction of the map where G is grassland and M is mountain.
     // G G G G G
     // M M M G G

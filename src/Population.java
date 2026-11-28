@@ -1,7 +1,9 @@
 import java.util.*;
 
-public class Population
+public class Population implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
   // Rather than having a massive list of creatures, have a
   //  given creature profile and a number indicating how many
   //  of said profile there are. Manage numbers rather than
@@ -12,19 +14,194 @@ public class Population
   // more deterministic behavior.
   private Boolean randomness_override = false;
 
-  // Rate how how likely a given creature is to change their
-  //  Occupation at any given iteration.
+  // How likely a given creature profile is to have some of its members
+  //  change Occupation over a YEAR, and what fraction of them change.
   // NOTE : The value is represented as 1 / X
   public static final int EVOLVE_RATE = 100;
 
+  // FOOD RULES
+  // BREAD is the only food. Each creature eats one BREAD a day.
+  public static final int BREAD_PER_DAY = 1;
+  public static final int BREAD_PER_WEEK = BREAD_PER_DAY * Sim.DAYS_PER_WEEK;
+
+  // Ages and sexes of everyone, children included. Adults here are the same
+  //  people as in 'creatures' (kept in step by the methods below).
+  private Demographics demographics = new Demographics();
+
+  // Occupations children take up straight away when they come of age;
+  //  anything else needs an apprenticeship (training)
+  public static final Set<Occupation> UNSKILLED = Collections.unmodifiableSet(
+    EnumSet.of(Occupation.LABORER, Occupation.PEASANT, Occupation.HIRELING));
+  // Young adults waiting to start an apprenticeship in their parent's
+  //  Occupation (they work as LABORERs meanwhile). Drained by the Tile.
+  private Map<Occupation, Integer> apprentices = new EnumMap<Occupation, Integer>(Occupation.class);
+
   public Population()
   {
-    this.creatures = new HashMap<Creature, Integer>();
+    this.creatures = new LinkedHashMap<Creature, Integer>();
+  }
+
+  public Demographics getDemographics()
+  {
+    return demographics;
+  }
+
+  // Number of adults (the people in the occupation profiles)
+  public int getAdultCount()
+  {
+    int n = 0;
+    for (int v : creatures.values()) n += v;
+    return n;
+  }
+
+  public int getChildCount()
+  {
+    return demographics.childCount();
+  }
+
+  // Take the young adults waiting to start apprenticeships
+  public Map<Occupation, Integer> drainApprentices()
+  {
+    Map<Occupation, Integer> out = apprentices;
+    apprentices = new EnumMap<Occupation, Integer>(Occupation.class);
+    return out;
+  }
+
+  // BREAD this population needs to eat in one tick (week). Children eat a
+  //  full ration too.
+  public int getBreadNeededPerWeek()
+  {
+    return getPopulation() * BREAD_PER_WEEK;
+  }
+
+  // Apply a week of eating when only 'bread_eaten' BREAD was available, and
+  //  return how many starved to death.
+  // A creature can go one week without BREAD; going the whole week without
+  //  any kills it. BREAD is handed out a full week's ration (7) at a time so
+  //  as many as possible eat; anyone left over got nothing all week and
+  //  dies. Someone who gets part of a ration (1-6 BREAD) survives.
+  // The dead are taken evenly from everyone, children included.
+  public int starve(int bread_eaten)
+  {
+    int people = getPopulation();
+    int fed = (Math.max(0, bread_eaten) + BREAD_PER_WEEK - 1) / BREAD_PER_WEEK;
+    int dead = Math.max(0, people - fed);
+    return removeProportionally(dead);
+  }
+
+  // Remove 'n' people spread evenly over everyone, adults and children.
+  //  Returns how many were removed.
+  public int removeProportionally(int n)
+  {
+    int total = getPopulation();
+    if (n <= 0 || total == 0)
+    {
+      return 0;
+    }
+    if (n >= total)
+    {
+      wipeOutPopulation();
+      return total;
+    }
+    int adults = getAdultCount();
+    int adult_n = Math.min(adults, (int)Math.round((double)n * adults / total));
+    int child_n = Math.min(getChildCount(), n - adult_n);
+    adult_n = n - child_n;
+    removeProfilesProportionally(adult_n);
+    demographics.removeAdults(adult_n);
+    demographics.removeChildren(child_n);
+    return n;
+  }
+
+  // Remove 'n' adults from the occupation profiles in proportion to their
+  //  size (largest remainder first, ties in map order), without touching
+  //  the Demographics. Returns how many were removed.
+  private int removeProfilesProportionally(int n)
+  {
+    int total = getAdultCount();
+    if (n <= 0 || total == 0)
+    {
+      return 0;
+    }
+    if (n >= total)
+    {
+      wipeOutPopulation();
+      return total;
+    }
+    ArrayList<Map.Entry<Creature, Integer>> entries = new ArrayList<Map.Entry<Creature, Integer>>(creatures.entrySet());
+    int[] remove = new int[entries.size()];
+    double[] remainder = new double[entries.size()];
+    int assigned = 0;
+    for (int i = 0; i < entries.size(); i++)
+    {
+      double exact = entries.get(i).getValue() * (double)n / total;
+      remove[i] = (int)Math.floor(exact);
+      remainder[i] = exact - remove[i];
+      assigned += remove[i];
+    }
+    while (assigned < n)
+    {
+      int best = -1;
+      for (int i = 0; i < entries.size(); i++)
+      {
+        if (remove[i] < entries.get(i).getValue() && (best < 0 || remainder[i] > remainder[best]))
+        {
+          best = i;
+        }
+      }
+      remove[best]++;
+      remainder[best] = -1.0;
+      assigned++;
+    }
+    for (int i = 0; i < entries.size(); i++)
+    {
+      if (remove[i] > 0)
+      {
+        pullProfile(entries.get(i).getKey(), remove[i]);
+      }
+    }
+    return n;
+  }
+
+  // Each person (adult or child) dies with chance 'p'. Returns the dead.
+  public int killEach(double p)
+  {
+    int[] dead = demographics.killEach(p);
+    removeProfilesProportionally(dead[0]);
+    return dead[0] + dead[1];
+  }
+
+  // Move up to 'n' adults of Occupation 'o' to 'to', ages and all.
+  //  Returns how many moved.
+  public int transferOccupation(Population to, Occupation o, int n)
+  {
+    int moved = 0;
+    for (Creature c : new ArrayList<Creature>(creatures.keySet()))
+    {
+      if (moved >= n) break;
+      if (c.getOccupation() != o) continue;
+      int k = pullProfile(c, n - moved);
+      if (k > 0)
+      {
+        to.addProfile(new Creature(c.getRace(), o), k);
+        to.demographics.addAdults(demographics.removeAdultsMovingTo(k, to.demographics));
+        moved += k;
+      }
+    }
+    return moved;
+  }
+
+  // Move up to 'n' children to 'to'. Returns how many moved.
+  public int transferChildren(Population to, int n)
+  {
+    int k = Math.min(n, getChildCount());
+    to.demographics.addChildren(demographics.removeChildren(k));
+    return k;
   }
 
   public Population(int pop)
   {
-    this.creatures = new HashMap<Creature, Integer>();
+    this.creatures = new LinkedHashMap<Creature, Integer>();
     if (pop > 0)
     {
       populate_default_profiles(pop);
@@ -33,13 +210,13 @@ public class Population
   // Fixed number of creatures
   public Population(HashMap<Creature.Race, Integer> profile)
   {
-    this.creatures = new HashMap<Creature, Integer>();
+    this.creatures = new LinkedHashMap<Creature, Integer>();
     populate_profile(profile);
   }
   // Percentage of population multiplied by the scale provided
   // public Population(HashMap<Race, Double> profile, int scale)
   // {
-  //   this.creatures = new HashMap<Creature, Integer>();
+  //   this.creatures = new LinkedHashMap<Creature, Integer>();
   //   // populate_profile(profile);
   // }
 
@@ -52,19 +229,19 @@ public class Population
     // First layer focuses on race
     for (Map.Entry<Creature.Race, Integer> entry : map.entrySet())
     {
-      creatures.put(new Creature(entry.getKey()), entry.getValue());
+      pushCreature(new Creature(entry.getKey()), entry.getValue());
     }
   }
   // Based on Welsh Piper stats
   public void populate_default_profiles(int pop)
   {
-    Random rand = new Random();
+    Random rand = Sim.rng;
     int remaining = pop;
     Creature c = new Creature(Creature.Race.HUMAN);
     Map<Occupation, Double> occupation_rate = c.occupation_rate;
     // Apply head nobility, range 3-10 + added nobility
     remaining -= rand.nextInt(11 - 3) + 3;
-    creatures.put(new Creature(Creature.Race.HUMAN, Occupation.NOBLE), pop - remaining + (int)(occupation_rate.get(Occupation.NOBLE) * remaining));
+    pushCreature(new Creature(Creature.Race.HUMAN, Occupation.NOBLE), pop - remaining + (int)(occupation_rate.get(Occupation.NOBLE) * remaining));
     // Apply freeholders
     for (Map.Entry<Occupation, Double> entry : occupation_rate.entrySet())
     {
@@ -84,31 +261,28 @@ public class Population
         if (new_c.intValue() > 0)
         {
           // Add new creature (race + occ) * new_c into creatures map
-          creatures.put(new Creature(Creature.Race.HUMAN, o), new_c.intValue());
+          pushCreature(new Creature(Creature.Race.HUMAN, o), new_c.intValue());
           remaining -= new_c.intValue();
         }
       }
     }
     int num_citizens = remaining;
     num_citizens = (int)(num_citizens / 1.5);
-    creatures.put(new Creature(Creature.Race.HUMAN, Occupation.PEASANT), remaining - num_citizens);
-    creatures.put(new Creature(Creature.Race.HUMAN, Occupation.LABORER), num_citizens);
+    pushCreature(new Creature(Creature.Race.HUMAN, Occupation.PEASANT), remaining - num_citizens);
+    pushCreature(new Creature(Creature.Race.HUMAN, Occupation.LABORER), num_citizens);
   }
 
+  // Everyone: adults and children
   public int getPopulation()
   {
-    int pop = 0;
-    for (Map.Entry<Creature, Integer> entry : creatures.entrySet())
-    {
-      pop += entry.getValue();
-    }
-    return pop;
+    return getAdultCount() + getChildCount();
   }
 
   public void wipeOutPopulation()
   {
     creatures = null;
-    creatures = new HashMap<Creature, Integer>();
+    creatures = new LinkedHashMap<Creature, Integer>();
+    demographics.clear();
   }
 
   public void setRandomnessOverride(Boolean b)
@@ -144,7 +318,7 @@ public class Population
       System.out.println("ERROR - Invalid Occupation in query getCreatureList().");
       return null;
     }
-    Map<Creature, Integer> found = new HashMap<Creature, Integer>();
+    Map<Creature, Integer> found = new LinkedHashMap<Creature, Integer>();
     Creature c;
     for (Map.Entry<Creature, Integer> entry : creatures.entrySet())
     {
@@ -209,12 +383,32 @@ public class Population
     }
     return null;
   }
-  // Remove 'n' number of creatures and return them
+  // Remove 'n' number of creatures and return them. Their ages are taken
+  //  evenly from all adults.
   public Map<Creature, Integer> pullCreature(Creature c, int n)
+  {
+    Map<Creature, Integer> pulled = pullCreatureProfile(c, n);
+    if (pulled != null)
+    {
+      for (int k : pulled.values()) demographics.removeAdults(k);
+    }
+    return pulled;
+  }
+
+  // Remove up to 'n' from profile 'c' (Demographics untouched). Returns how many.
+  private int pullProfile(Creature c, int n)
+  {
+    Map<Creature, Integer> pulled = pullCreatureProfile(c, n);
+    int k = 0;
+    if (pulled != null) for (int v : pulled.values()) k += v;
+    return k;
+  }
+
+  private Map<Creature, Integer> pullCreatureProfile(Creature c, int n)
   {
     int num_available;
     Creature actual = fetchCreature(c);
-    Map<Creature, Integer> valid_creatures = new HashMap<Creature, Integer>();
+    Map<Creature, Integer> valid_creatures = new LinkedHashMap<Creature, Integer>();
     if (actual != null)
     {
       num_available = creatures.get(actual);
@@ -234,9 +428,19 @@ public class Population
     }
     return null;
   }
-  // Add 'n' number of creatures
+  // Add 'n' number of creatures, as adults with the usual mix of ages and
+  //  half men, half women
   public void pushCreature(Creature c, int n)
   {
+    if (n <= 0) return;
+    addProfile(c, n);
+    demographics.addAdultsDefault(n);
+  }
+
+  // Add 'n' to profile 'c' (Demographics untouched)
+  private void addProfile(Creature c, int n)
+  {
+    if (n <= 0) return;
     Creature actual = fetchCreature(c);
     // If creature doesn't exist, just add n
     if (actual == null)
@@ -351,7 +555,7 @@ public class Population
   public Population splitPopulation(Map<Creature, Integer> pull_creatures)
   {
     Population new_pop = new Population();
-    Map<Creature, Integer> creature_entry = new HashMap<Creature, Integer>();
+    Map<Creature, Integer> creature_entry = new LinkedHashMap<Creature, Integer>();
     if (pull_creatures == null)
     {
       System.out.println("ERROR: Invalid creature list. Cannot split population!");
@@ -365,12 +569,13 @@ public class Population
         // NOTE - Rather than shoving the entry data into the pushCreature call,
         //  we get a key value pair in case not all  of the 'n' number of
         //  creatures exist. Cannot assume we can pull all 'n' creatures 'c'
-        creature_entry = pullCreature(entry.getKey(), entry.getValue());
-        // Add the entry to the new population
-        // TODO - Make this less dumb
+        creature_entry = pullCreatureProfile(entry.getKey(), entry.getValue());
+        if (creature_entry == null) continue;
+        // Add the entry to the new population, ages and all
         for (Map.Entry<Creature, Integer> sub_entry : creature_entry.entrySet())
         {
-          new_pop.pushCreature(sub_entry.getKey(), sub_entry.getValue());
+          new_pop.addProfile(sub_entry.getKey(), sub_entry.getValue());
+          new_pop.demographics.addAdults(demographics.removeAdultsMovingTo(sub_entry.getValue(), new_pop.demographics));
           break;
         }
       }
@@ -391,8 +596,10 @@ public class Population
     {
       for (Map.Entry<Creature, Integer> entry : new_creatures.entrySet())
       {
-        pushCreature(entry.getKey(), entry.getValue());
+        addProfile(entry.getKey(), entry.getValue());
       }
+      // Everyone's ages, and their children
+      demographics.addAll(p.demographics);
     }
     return true;
   }
@@ -414,7 +621,7 @@ public class Population
     // Loop through the creatures, and if any share the same Occupation as old_o,
     // then execute the modifyOccupation method to change them. Whatever wasn't changed
     // will be used in the next iteration in the for loop
-    Map<Creature, Integer> found = new HashMap<Creature, Integer>();
+    Map<Creature, Integer> found = new LinkedHashMap<Creature, Integer>();
     for (Map.Entry<Creature, Integer> entry : creatures.entrySet())
     {
       if (entry != null)
@@ -447,11 +654,13 @@ public class Population
   //  to support micro-evolution.
   public int update(double tax_rate, int inf)
   {
-    Map<Creature, Integer> removed = new HashMap<Creature, Integer>();
+    Map<Creature, Integer> removed = new LinkedHashMap<Creature, Integer>();
     Creature c;
     int c_n;
     int c_new_n;
-    int tax_collected = 0;
+    // Per-tick taxes are fractional (e.g. a peasant pays ~0.006 CP/week), so
+    //  sum them exactly and round once at the end.
+    double tax_collected = 0.0;
     // Update each individual creature profile based on tile values
     for (Map.Entry<Creature, Integer> entry : creatures.entrySet())
     {
@@ -473,7 +682,8 @@ public class Population
         {
           // If the creature dies, just add their wealth to tax collected
           // TODO - Find a better way to distribute the wealth
-          tax_collected += c.getWealth();
+          // NOTE - Wealth is per-capita, so multiply by how many there were
+          tax_collected += Math.max(0.0, c.getWealth()) * c_n;
           removed.put(c, 0);
         }
       }
@@ -483,60 +693,90 @@ public class Population
     {
       creatures.remove(entry.getKey());
     }
-    // System.out.println("tax_collected = " + tax_collected);
+    // A week of life: deaths by age, births, birthdays (see Demographics)
+    if (!randomness_override)
+    {
+      Map<Occupation, Integer> jobs = new EnumMap<Occupation, Integer>(Occupation.class);
+      for (Map.Entry<Creature, Integer> entry : creatures.entrySet())
+      {
+        jobs.merge(entry.getKey().getOccupation(), entry.getValue(), Integer::sum);
+      }
+      Map<Occupation, Integer> grown_up = new EnumMap<Occupation, Integer>(Occupation.class);
+      int adult_deaths = demographics.step(inf, jobs, grown_up);
+      removeProfilesProportionally(adult_deaths);
+      // Children who came of age take up their parent's Occupation. Skilled
+      //  ones work as LABORERs until their apprenticeship starts.
+      for (Map.Entry<Occupation, Integer> g : grown_up.entrySet())
+      {
+        if (UNSKILLED.contains(g.getKey()))
+        {
+          addProfile(new Creature(Creature.Race.HUMAN, g.getKey()), g.getValue());
+        }
+        else
+        {
+          addProfile(new Creature(Creature.Race.HUMAN, Occupation.LABORER), g.getValue());
+          apprentices.merge(g.getKey(), g.getValue(), Integer::sum);
+        }
+      }
+    }
     // Evolve the Occupations
     if (!randomness_override)
     {
       micro_evolve();
     }
 
-    return tax_collected;
+    return Sim.roundStochastic(tax_collected);
   }
 
-  // Helper function that changes Occupations randomly
-  // TODO : Make this support changing multiple Occupations at once.
-  //  Currently there are chicken and egg issues with modifying the same
-  //  Map while iterating over it, hoe ass.
+  // Helper function that changes Occupations randomly.
+  // Each creature profile has a 1 / EVOLVE_RATE chance per YEAR of having
+  //  1 + (1 / EVOLVE_RATE) of its members switch to a random Occupation they
+  //  are allowed to convert into. The annual chance is converted to a weekly
+  //  one so the yearly behavior doesn't depend on the tick length.
   public void micro_evolve()
   {
-    Random r = new Random();
-    // Want to screenshot the creatures list because it's actually
-    //  going to be changing as we iterate over it.
-    int iteration = 0;
+    Random r = Sim.rng;
+    double chance = Sim.chancePerTick(1.0 / EVOLVE_RATE);
+    Occupation[] all_occupations = Occupation.values();
+    // Decide every change first, then apply them. Modifying the creatures
+    //  map while iterating over it is what previously limited us to one
+    //  change per update.
+    Map<Creature, Occupation> changes = new LinkedHashMap<Creature, Occupation>();
     for (Map.Entry<Creature, Integer> entry : creatures.entrySet())
     {
-      // We hit the 1 / EVOLVE_RATE case
-      if (r.nextInt(EVOLVE_RATE) == 0)
+      if (r.nextDouble() >= chance)
       {
-        // Number of this particular creature that will change
-        // => 1 + <100> * (1->1000 / 1000)
-        int num_changed = (int)(1.0 + entry.getValue() * (1.0 / EVOLVE_RATE));
-        // Total possible Occupations we could choose from
-        int occupation_rate = Occupation.values().length;
-        // Occupation we're converting from
-        Occupation occFrom = entry.getKey().getOccupation();
-        // Occupation we're converting too
-        Occupation occTo = null;
-        // Check if we have a valid conversion
-        int attempts = 0;
-        while (!OccupationManager.isValidConversion(occTo, occFrom) && attempts < occupation_rate * occupation_rate)
-        {
-          // If we don't, keep randomly changing Occupations until we get a valid conversion
-          occTo = Occupation.values()[r.nextInt(occupation_rate)];
-          attempts += 1;
-        }
-        // Didn't find a conversion in time, move on with our lives
-        if (attempts == EVOLVE_RATE && !OccupationManager.isValidConversion(occTo, occFrom))
-        {
-          continue;
-        }
-        // System.out.println(occFrom.name() + " -> " + occTo.name() + " : " + num_changed);
-        Creature changed = new Creature(entry.getKey().getRace(), occTo);
-        // Push the new Creature onto the map, and pull the old one.
-        pushCreature(changed, num_changed);
-        pullCreature(entry.getKey(), num_changed);
-        break;
+        continue;
       }
+      Occupation occFrom = entry.getKey().getOccupation();
+      // Collect every Occupation this one can validly convert into and pick
+      //  one at random.
+      ArrayList<Occupation> options = new ArrayList<Occupation>();
+      for (Occupation candidate : all_occupations)
+      {
+        if (candidate != occFrom && OccupationManager.isValidConversion(candidate, occFrom))
+        {
+          options.add(candidate);
+        }
+      }
+      // Nothing this Occupation can become, move on with our lives
+      if (options.isEmpty())
+      {
+        continue;
+      }
+      changes.put(entry.getKey(), options.get(r.nextInt(options.size())));
+    }
+    for (Map.Entry<Creature, Occupation> change : changes.entrySet())
+    {
+      Creature from = change.getKey();
+      Integer count = creatures.get(from);
+      if (count == null)
+      {
+        continue;
+      }
+      // Number of this particular creature that will change
+      int num_changed = Math.min(count, (int)(1.0 + count * (1.0 / EVOLVE_RATE)));
+      modifyOccupation(from, change.getValue(), num_changed);
     }
   }
 
@@ -599,7 +839,7 @@ public class Population
     pop.printPopulation();
     // Test splitting
     System.out.println("====TEST SPLIT====");
-    Map<Creature, Integer> splitMap = new HashMap<Creature, Integer>();
+    Map<Creature, Integer> splitMap = new LinkedHashMap<Creature, Integer>();
     splitMap.put(combine_c_1, 450);
     splitMap.put(split_c_4, 15);
     Population pop2 = pop.splitPopulation(splitMap);

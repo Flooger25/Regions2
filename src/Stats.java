@@ -1,7 +1,9 @@
 import java.util.*;
 
-public class Stats
+public class Stats implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
   // STR, DEX, CON, INT, WIS, CHA
   private int[] stats = new int[6];
   private int[] saves = new int[6];

@@ -1,7 +1,9 @@
 import java.util.*;
 
-public class Dice
+public class Dice implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
   private int numDice;
   private Die dice;
 

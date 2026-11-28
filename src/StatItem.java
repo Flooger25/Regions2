@@ -1,7 +1,9 @@
 import java.util.*;
 
-public class StatItem
+public class StatItem implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
   private Dice dice;
   private int modifier;
 

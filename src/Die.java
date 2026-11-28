@@ -1,14 +1,18 @@
 import java.util.*;
 
-public class Die
+public class Die implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
   private int value;
-  private Random rand;
+  // NOTE - Always the simulation's seeded source (Sim.rng); not saved
+  private transient Random rand;
 
   public Die(int value)
   {
     this.value = value;
-    this.rand = new Random();
+    // The simulation's seeded source, so dice rolls repeat too
+    this.rand = Sim.rng;
   }
   // Return value assigned to this given die
   public int getValue()
@@ -18,7 +22,7 @@ public class Die
   // Roll die. Return 1-n
   public int rollDie()
   {
-    return rand.nextInt(value) + 1;
+    return Sim.rng.nextInt(value) + 1;
   }
   // Just test stuff
   public static void main(String[] args)

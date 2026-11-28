@@ -47,8 +47,10 @@ import java.util.*;
 // - feed as much of local population
 // - publish needed food
 //
-public class Policy
+public class Policy implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
     State state;
     // Valid occupations we can transform into
     ArrayList<Occupation> avail_to;
@@ -98,16 +100,22 @@ public class Policy
     //  at any point of course, however, this is just for ease of use.
     private void addDefaultValues()
     {
+        // Spare hands first: laborers can be put to farming when food runs short
+        avail_from.add(Occupation.LABORER);
         avail_from.add(Occupation.HIRELING);
         avail_from.add(Occupation.LUMBERJACK);
         avail_from.add(Occupation.MINER);
         avail_from.add(Occupation.FARMER);
+        avail_from.add(Occupation.HUNTER);
         avail_from.add(Occupation.MINER);
         avail_from.add(Occupation.CHARCOALER);
         avail_from.add(Occupation.MASON);
         avail_from.add(Occupation.MILLER);
         avail_from.add(Occupation.WOODCRAFTER);
         avail_from.add(Occupation.ADVENTURER);
+        // Last: pioneers in a new village pitch in with food when they must
+        avail_from.add(Occupation.SCOUT);
+        avail_from.add(Occupation.GUARD);
     }
 
     public Boolean hasState()

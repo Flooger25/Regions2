@@ -13,8 +13,10 @@ enum Relationship
   ALLIANCE, FRIENDLY, NEUTRAL, RIVALRY, WAR
 }
 
-public class State
+public class State implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
   public static TileManager manager;
   private long uid;
   private String name;
@@ -51,7 +53,7 @@ public class State
   private void initialization()
   {
     this.parent = null;
-    Random rand = new Random();
+    Random rand = Sim.rng;
     this.color = new Color(rand.nextInt(256), rand.nextInt(256), rand.nextInt(256));
     this.orders = new LinkedList<Order>();
     this.sub_states = new LinkedList<State>();
@@ -247,6 +249,16 @@ public class State
   public Color getColor()
   {
     return color;
+  }
+
+  public String getName()
+  {
+    return name;
+  }
+
+  public StateType getType()
+  {
+    return type;
   }
 
   public LinkedList<Order> transmitOrders()

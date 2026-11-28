@@ -1,15 +1,10 @@
 import java.util.*;
 import java.lang.Math;
 
-// JUnit testing infrastructure
-import org.junit.Test;
-import static org.junit.Assert.assertEquals;
-import org.junit.runner.JUnitCore;
-import org.junit.runner.Result;
-import org.junit.runner.notification.Failure;
-
-public class Creature
+public class Creature implements java.io.Serializable
 {
+  private static final long serialVersionUID = 1L;
+
   public enum Race
   {
     HUMAN, ELF, DWARF, ORC
@@ -53,7 +48,7 @@ public class Creature
   // NOTE - Lifstyle is assumed to be half of the income
   // Upkeep is assumed to be 1/3 of the income
   // Total expenditures (before tax) is thus 5/6
-  private static final Map<Occupation, Integer> occupation_income =
+  public static final Map<Occupation, Integer> occupation_income =
     new Hashtable<Occupation, Integer>()
     {{
       // Poor
@@ -73,6 +68,9 @@ public class Creature
       // put(Occupation.CITIZEN, 1/1.5)
       put(Occupation.HIRELING, 6);
       put(Occupation.LABORER, 6);
+      // Farmers were missing (they earned 1 CP a year, so taxes never paid for
+      //  upkeep); a modest wage like a laborer's
+      put(Occupation.FARMER, 6);
       // Freeholders
       put(Occupation.LUMBERJACK, 30);
       // put(Occupation.MINER, 1/1000);
@@ -88,6 +86,9 @@ public class Creature
       put(Occupation.PRIEST, 60);
       // Law Enforcement
       put(Occupation.LAW_ENFORCEMENT, 30);
+      put(Occupation.GUARD, 30);
+      put(Occupation.SCOUT, 30);
+      put(Occupation.HUNTER, 6);
       // Nobility
       put(Occupation.NOBLE, 120);
     }};
@@ -95,10 +96,10 @@ public class Creature
   private Race race;
   private int age;
   private Occupation occupation;
-  private int wealth;
-  private int income;
-  private int cost_of_living;
-  private int last_tax_collected;
+  private double wealth;
+  private double income;
+  private double cost_of_living;
+  private double last_tax_collected;
   // TODO
   // private Statistics stats;
   // arr[age][occupation]
@@ -168,7 +169,7 @@ public class Creature
     {
       income = occupation_income.get(o);
     }
-    cost_of_living = (int)(income * 5 / 6);
+    cost_of_living = income * 5.0 / 6.0;
   }
 
   private Occupation generate_occupation()
@@ -215,12 +216,14 @@ public class Creature
     return occupation;
   }
 
-  public int getWealth()
+  // Per-capita wealth of this creature profile
+  public double getWealth()
   {
     return wealth;
   }
 
-  public int getTax()
+  // Per-capita tax paid on the most recent tick
+  public double getTax()
   {
     return last_tax_collected;
   }
@@ -230,59 +233,18 @@ public class Creature
     return (int)(100.0 * Math.log(I + 1) + 1);
   }
 
+  // Advance 'n' creatures of this profile by one tick (one week): a week of
+  //  income, tax and cost of living. 'income' and 'cost_of_living' are
+  //  annual, so they're converted with Sim.perTick().
+  // NOTE - Births and deaths are no longer worked out here; Demographics
+  //  handles them by age and sex (see Population.update).
+  // Returns the number of creatures of this profile (unchanged).
   public int update(double tax_rate, int n, int inf)
   {
-    int new_quantity = n;
-    Random rand = new Random();
-    // Worked for a year
-    last_tax_collected = (int)(income * tax_rate);
-    wealth += income - last_tax_collected - cost_of_living;
-
-    // Chance of death based on:
-    //  1. health
-    //  2. life_expectancy
-    //  3. 'n' number of creature we're processing
-  
-    double expected_deaths = n * (1.0 / life_expectancy.get(race));
-    // System.out.println("expected_deaths = " + expected_deaths);
-    // Apply health based on infrastructure + wealth
-    //  level of infrastructure => more access to medical service
-    expected_deaths *= (1.0 - ((inf - 0) / 100) );
-    // System.out.println("expected_deaths = " + expected_deaths);
-    //  wealth => more access to medical services
-    if (wealth >= 1) expected_deaths *= (1.0 - (Math.log10(wealth) / 100) );
-    else expected_deaths *= 1.1;
-    // System.out.println("expected_deaths = " + expected_deaths);
-    if (expected_deaths < 1.0 && expected_deaths > 0.0)
-    {
-      // If our expected is less than 1, randomize if we subtract 1
-      if ( rand.nextInt(100) < (int)(expected_deaths * 100))
-      {
-        new_quantity -= 1;
-      }
-    }
-    else
-    {
-      new_quantity -= (int)expected_deaths;
-    }
-
-    // Births
-    // 1.1% for 72.6 LE
-    // 1.1 / (LE / 72.6) = (1.1 * 72.6) / LE = exp_births
-    double expected_births = n * ((1.1 / 100) * 72.6) / life_expectancy.get(race);
-    // System.out.println("expected_births = " + expected_births);
-    if (expected_births < 1.0)
-    {
-      // If our expected is less than 1, randomize if we add 1
-      if ( rand.nextInt(100) < (int)(expected_births * 100))
-      {
-        new_quantity += 1;
-      }
-    }
-    else
-    {
-      new_quantity += (int)expected_births;
-    }
+    // Worked for a week
+    double weekly_income = Sim.perTick(income);
+    last_tax_collected = weekly_income * tax_rate;
+    wealth += weekly_income - last_tax_collected - Sim.perTick(cost_of_living);
 
     // Go into poverty
     if (wealth <= 0)
@@ -290,46 +252,17 @@ public class Creature
       occupation = Occupation.PEASANT;
     }
 
-    // System.out.println(n + " => " + new_quantity);
-
-    return new_quantity;
-  }
-
-  public static class CreatureTests
-  {
-    private final Creature creature = new Creature(Race.HUMAN);
-    @Test
-    public void test1()
-    {
-      assertEquals(0, creature.getWealth());
-    }
+    return n;
   }
 
   public static void main(String[] args)
   {
-    Boolean test = false;
-    // Make sure a 'test' argument was provided. If it wasn't, then we
-    //  will not utilize the JUnit testing infrastructure
-    for (int index = 0; index < args.length; ++index)
+    Creature c = new Creature(Race.HUMAN, Occupation.LUMBERJACK);
+    System.out.println(c);
+    for (int i = 0; i < Sim.WEEKS_PER_YEAR; i++)
     {
-      if (args[index].equals("test"))
-      {
-        test = true;
-        break;
-      }
+      c.update(0.1, 1000, 1);
     }
-    // Use JUnit tests, otherwise do anything else
-    if (test)
-    {
-      JUnitCore JUC = new JUnitCore();
-      Result result = JUC.runClasses(CreatureTests.class);
-
-      for (Failure failure : result.getFailures()) {
-        System.out.println(failure.toString());
-      }
-      System.out.println(result.wasSuccessful());
-    }
-
-    System.out.println("EDDIE");
+    System.out.println("After one year at 10% tax: " + c);
   }
 }
